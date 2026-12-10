@@ -39,6 +39,12 @@ from run4221.researcher.policy import (
     source_domain,
     tracked_race_day,
 )
+from run4221.researcher.registration_status import (
+    STATUS_POLICY,
+    RegistrationStatusCheck,
+    StatusEvidenceError,
+    resolve_registration_status,
+)
 from run4221.researcher.schemas import (
     ArtifactReference,
     AssessorTerminalDecision,
@@ -200,6 +206,7 @@ class AssessmentRequest(ResearchSchema):
 _ASSESSMENT_ADAPTERS = {
     "profile": TypeAdapter(ProfileAssessmentOutcome),
     "refresh": TypeAdapter(RefreshAssessment),
+    "registration_status": TypeAdapter(RegistrationStatusCheck),
 }
 
 class AgentRunState(StrEnum):
@@ -307,6 +314,7 @@ class ResearchAgentJob:
         budget: ResearchBudget,
         model: str = DEFAULT_RESEARCH_MODEL,
         runner: AgentRunner | None = None,
+        separate_status_check: bool = False,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         clean_instructions = instructions.strip()
@@ -322,6 +330,7 @@ class ResearchAgentJob:
         self.prompt_reference = clean_prompt_reference
         self.model = model.strip()
         self.runner = runner or SDKRunner()
+        self.separate_status_check = separate_status_check
         self.budget = JobBudgetTracker(budget, clock=clock)
 
     async def scout(self, request: ScoutRequest) -> ScoutRunResult:
@@ -405,7 +414,8 @@ class ResearchAgentJob:
                 error_code=error.cap.value,
             )
 
-        agent = self._assessor_agent(limits, request.mode)
+        mode = self._assessment_mode(request)
+        agent = self._assessor_agent(limits, mode)
         observations = _RunResponses(limits.max_output_tokens)
         try:
             result = await asyncio.wait_for(
@@ -427,7 +437,7 @@ class ResearchAgentJob:
 
         metadata, cap = self._observe_result(result)
         raw_outcome = getattr(result, "final_output", None)
-        metadata = _attempt_metadata(metadata, request.mode, raw_outcome)
+        metadata = _attempt_metadata(metadata, mode, raw_outcome)
         if cap is not None:
             return AssessmentRunResult(
                 state=AgentRunState.CAPPED,
@@ -447,7 +457,7 @@ class ResearchAgentJob:
                 detail=_SAFE_DETAILS["malformed_output"],
             )
         try:
-            assessed = _ASSESSMENT_ADAPTERS[request.mode].validate_python(raw_outcome)
+            assessed = _ASSESSMENT_ADAPTERS[mode].validate_python(raw_outcome)
         except (TypeError, ValidationError) as error:
             return AssessmentRunResult(
                 state=AgentRunState.INCONCLUSIVE,
@@ -457,7 +467,14 @@ class ResearchAgentJob:
             )
 
         try:
+            if isinstance(assessed, RegistrationStatusCheck):
+                return AssessmentRunResult(
+                    state=AgentRunState.SUCCEEDED, metadata=metadata,
+                    decision=resolve_registration_status(assessed, request),
+                )
             return _resolve_assessor_decision(assessed, request, metadata)
+        except StatusEvidenceError as error:
+            return self._rejected_assessment(metadata, str(error))
         except _MissingEvidenceQuote:
             return self._rejected_assessment(metadata, "unverified_field_quote")
         except _UnknownEvidenceKey:
@@ -514,11 +531,21 @@ class ResearchAgentJob:
             ),
         )
 
+    def _assessment_mode(self, request: AssessmentRequest):
+        if self.separate_status_check and request.mode == "refresh" and request.focus:
+            return request.focus
+        return request.mode
+
     def _assessor_agent(
-        self, limits: ProviderCallLimits, mode: Literal["profile", "refresh"]
+        self, limits: ProviderCallLimits, mode: Literal["profile", "refresh", "registration_status"]
     ) -> Agent[None]:
         boundary = _ASSESSOR_BOUNDARY
-        if mode == "refresh":
+        output_type = ProfileAssessmentOutcome
+        if mode == "registration_status":
+            output_type = RegistrationStatusCheck
+            boundary = STATUS_POLICY
+        elif mode == "refresh":
+            output_type = RefreshAssessment
             boundary += "\n" + _REFRESH_FIELD_POLICY
         return Agent(
             name="Run4221 evidence assessor",
@@ -528,7 +555,7 @@ class ResearchAgentJob:
             ),
             model=self.model,
             tools=[],
-            output_type=ProfileAssessmentOutcome if mode == "profile" else RefreshAssessment,
+            output_type=output_type,
             model_settings=ModelSettings(
                 parallel_tool_calls=False,
                 max_tokens=limits.max_output_tokens,
@@ -615,8 +642,9 @@ class ResearchAgentJob:
                 output_tokens=metadata.output_tokens,
             ),
         )
-        payload = observations.final_outcome(request.mode)
-        metadata = _attempt_metadata(metadata, request.mode, payload)
+        mode = self._assessment_mode(request)
+        payload = observations.final_outcome(mode)
+        metadata = _attempt_metadata(metadata, mode, payload)
         if isinstance(error, LengthFinishReasonError):
             metadata = replace(metadata, stop_reason="length")
         if (
@@ -633,7 +661,7 @@ class ResearchAgentJob:
             reason = "unknown"
             if payload is not None:
                 try:
-                    _ASSESSMENT_ADAPTERS[request.mode].validate_python(payload)
+                    _ASSESSMENT_ADAPTERS[mode].validate_python(payload)
                 except ValidationError as validation_error:
                     reason = _validation_failure(validation_error, metadata)
             elif metadata.stop_reason == "completed":
@@ -1108,6 +1136,17 @@ def _attempt_metadata(metadata: AgentRunMetadata, mode: str, outcome: object) ->
 
     # Keep only bounded identifiers from the model boundary. Unknown keys,
     # proposed values, explanations and captured page text never enter diagnostics.
+    if mode == "registration_status":
+        facts = outcome.get("facts")
+        keys = {
+            fact["evidence_key"] for fact in facts if isinstance(fact, Mapping)
+            and isinstance(fact.get("evidence_key"), str)
+            and re.fullmatch(r"E[1-8]", fact["evidence_key"])
+        } if isinstance(facts, (list, tuple)) else set()
+        return replace(
+            metadata, mode=mode, attempted_fields=("registration_status",) if facts else (),
+            attempted_evidence_keys=tuple(sorted(keys)),
+        )
     action = outcome.get("action")
     known_actions = {"profile_event", "inconclusive", "request_evidence", "observe_fields"}
     fields: set[str] = set()
