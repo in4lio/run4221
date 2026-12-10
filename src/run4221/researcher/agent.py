@@ -618,7 +618,13 @@ class ResearchAgentJob:
         metadata = _attempt_metadata(metadata, request.mode, payload)
         if isinstance(error, LengthFinishReasonError):
             metadata = replace(metadata, stop_reason="length")
-        if state is AgentRunState.CAPPED:
+        if (
+            isinstance(error, BudgetExhausted)
+            and error.cap is BudgetCap.OUTPUT_TOKENS
+            and self.budget.remaining_output_tokens > 0
+        ):
+            reason = "call_output_budget_exhausted"
+        elif state is AgentRunState.CAPPED:
             reason = "job_budget_exhausted"
         elif metadata.output_was_truncated:
             reason = "provider_output_truncated"

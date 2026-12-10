@@ -352,8 +352,10 @@ class ResearcherService:
                 limit = assessment.metadata.output_token_limit
                 if not (
                     len(captures) == 1
-                    and assessment.state is AgentRunState.INCONCLUSIVE
-                    and assessment.metadata.failure_reason == "provider_output_truncated"
+                    and assessment.state in {AgentRunState.INCONCLUSIVE, AgentRunState.CAPPED}
+                    and assessment.metadata.failure_reason in {
+                        "provider_output_truncated", "call_output_budget_exhausted"
+                    }
                     and limit is not None and limit < self.budget.max_output_tokens_per_job
                 ):
                     return await self._finish_agent_outcome(run_id, source.url, assessment)

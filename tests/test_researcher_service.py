@@ -591,9 +591,9 @@ def test_missing_precision_citation_still_routes_post_race_lottery_to_edition_se
     assert len(audit["suspect_sources"]) == 1
 
 
-@pytest.mark.parametrize("clipped", [False, True])
+@pytest.mark.parametrize("first_outcome", ["complete", "partial", "sdk_cap"])
 def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported_update(
-    tmp_path: Path, clipped: bool,
+    tmp_path: Path, first_outcome: str,
 ) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)
@@ -639,12 +639,24 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
                 "description": "The overview omits the standard entry deadline.",
             },
         })
-        if clipped:
+        if first_outcome != "complete":
             first = fake_result(
                 {"observed_fields": {"registration_status": "open"}}, output_tokens=616
             )
-            first.raw_responses[0].output.append({"type": "message", "status": "incomplete"})
-        runner = FakeRunner(
+            if first_outcome == "partial":
+                first.raw_responses[0].output.append({"type": "message", "status": "incomplete"})
+
+        class RunnerWithHooks(FakeRunner):
+            async def run(self, starting_agent, input, **kwargs):
+                result = await super().run(starting_agent, input, **kwargs)
+                if first_outcome == "sdk_cap" and len(self.calls) == 1:
+                    hooks = kwargs["hooks"]
+                    await hooks.on_llm_end(None, starting_agent, result.raw_responses[0])
+                    await hooks.on_llm_start(None, starting_agent, "", [])
+                    pytest.fail("A second SDK call exceeded the first assessment allowance")
+                return result
+
+        runner = RunnerWithHooks(
             first,
             fake_result({"candidates": [candidate]}, web_search_calls=1),
             fake_result(update),
@@ -663,7 +675,7 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
         )
         result = asyncio.run(worker.refresh(source))
         limits = [call["starting_agent"].model_settings.max_tokens for call in runner.calls]
-        assert limits == ([616, 616, 1360] if clipped else [616, 1208, 1952])
+        assert limits == ([616, 1208, 1952] if first_outcome == "complete" else [616, 616, 1360])
         return result
 
     result = replay()
