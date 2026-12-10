@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 ShortText = Annotated[str, Field(min_length=1, max_length=240)]
@@ -295,19 +295,34 @@ class EvidenceGap(ResearchSchema):
     description: EvidenceText
 
 
+class RefreshObservedFields(ObservedEventFields):
+    @field_validator(*(field.value for field in EventUpdateField), mode="before")
+    @classmethod
+    def omit_placeholders(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().casefold() in {"", "unknown"}:
+            return None
+        return value
+
+
 class RefreshAssessment(AssessorTerminalDecision):
-    observed_fields: ObservedEventFields | None
+    observed_fields: RefreshObservedFields | None
     field_support: Annotated[
         tuple[FieldEvidenceSupport, ...], Field(max_length=len(EventUpdateField))
     ]
     gap: EvidenceGap | None
 
-    @field_validator("observed_fields")
+    @field_validator("field_support")
     @classmethod
-    def normalize_empty_observations(
-        cls, value: ObservedEventFields | None
-    ) -> ObservedEventFields | None:
-        return value if value and value.changed_fields else None
+    def omit_placeholder_support(
+        cls, support: tuple[FieldEvidenceSupport, ...], info: ValidationInfo,
+    ) -> tuple[FieldEvidenceSupport, ...]:
+        observed = info.data.get("observed_fields")
+        if observed is None:
+            return support
+        return tuple(
+            item for item in support
+            if item.field in observed.changed_fields or item.field not in observed.model_fields_set
+        )
 
     @model_validator(mode="after")
     def validate_update_support(self) -> Self:
@@ -318,8 +333,8 @@ class RefreshAssessment(AssessorTerminalDecision):
             if support_fields:
                 raise ValueError("Field support requires observed values.")
             return self
-        if set(support_fields) != set(self.observed_fields.changed_fields):
-            raise ValueError("field_support must exactly match the observed fields.")
+        if not set(support_fields).issubset(self.observed_fields.changed_fields):
+            raise ValueError("Field support requires a corresponding observed value.")
 
         applicability = {item.evidence_key: item for item in self.applicability}
         for support in self.field_support:

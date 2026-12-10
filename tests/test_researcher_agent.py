@@ -11,6 +11,7 @@ from agents.agent_output import AgentOutputSchema
 from agents.models.openai_responses import OpenAIResponsesModel
 from openai import AsyncOpenAI
 
+from run4221.ingestion.page_snapshot import PageLink, PageSnapshot
 from run4221.researcher.agent import (
     DEFAULT_RESEARCH_MODEL,
     AgentRunState,
@@ -29,6 +30,7 @@ from run4221.researcher.schemas import (
     ResearchBudget,
     ResearchCandidate,
 )
+from run4221.researcher.service import CapturedPage
 
 
 class FakeRunner:
@@ -120,6 +122,7 @@ def assess_decision(
     decision: object,
     *,
     mode: str = "refresh",
+    context: tuple[FrozenContextField, ...] = (),
     evidence: tuple[CapturedSnapshotEvidence, ...] | None = None,
 ):
     runner = FakeRunner(fake_result(decision))
@@ -131,6 +134,7 @@ def assess_decision(
     )
     request = AssessmentRequest(
         mode=mode,
+        context=context,
         evidence=evidence
         or (
             CapturedSnapshotEvidence(
@@ -1012,10 +1016,215 @@ def test_valid_update_maps_only_known_evidence_keys_to_exact_references() -> Non
     assert result.decision.applicability[1].evidence == second_reference
 
 
+@pytest.mark.parametrize("with_gap", [False, True])
+def test_refresh_without_any_supported_field_abstains_and_keeps_its_gap(with_gap):
+    report = valid_update_decision()
+    report["field_support"] = []
+    if with_gap:
+        report["gap"] = {"purpose": "registration_status", "description": "Check entry status."}
+    result = assess_decision(report)
+    assert result.decision.action == DecisionAction.INCONCLUSIVE
+    assert result.decision.proposed_fields is None
+    assert result.decision.field_support == ()
+    assert bool(result.gap) == with_gap
+
+
+def test_refresh_keeps_only_captures_containing_the_field_quote():
+    first = assessment_request().evidence[0]
+    second = first.model_copy(
+        update={
+            "reference": first.reference.model_copy(update={"content_hash": "c" * 64}),
+            "primary_text": "Entries are available.",
+        }
+    )
+    report = valid_update_decision()
+    report["field_support"][0]["evidence_keys"] = ["E1", "E2"]
+    report["applicability"].append(update_applicability("E2"))
+    result = assess_decision(report, evidence=(first, second))
+    assert result.decision is not None
+    assert result.decision.field_support[0].evidence == (first.reference,)
+    assert result.decision.evidence == [first.reference]
+
+
+def test_refresh_keeps_the_quoted_date_when_another_observation_lacks_support():
+    quote = "Registration opens on 12 May 2027."
+    capture = assessment_request().evidence[0].model_copy(update={"primary_text": quote})
+    report = {
+        **empty_report(),
+        "summary": quote,
+        "observed_fields": {
+            "registration_open_at": "2027-05-12",
+            "registration_open_precision": "date_only",
+            "registration_status": "unknown",
+            "event_date": "",
+            "registration_url": " ",
+        },
+        "applicability": [update_applicability(applicable_fields=["registration_open_at"])],
+        "field_support": [
+            {"field": "registration_open_at", "quote": quote, "evidence_keys": ["E1"]}
+        ],
+    }
+    typed = AgentOutputSchema(RefreshAssessment).validate_json(json.dumps(report))
+    result = assess_decision(typed, evidence=(capture,))
+    assert result.decision is not None
+    assert result.decision.proposed_fields.changed_fields == {"registration_open_at"}
+    assert [s.field for s in result.decision.field_support] == ["registration_open_at"]
+
+
+@pytest.mark.parametrize("independent_page", [False, True])
+def test_unquoted_later_lottery_cannot_confirm_status_on_the_same_capture(independent_page):
+    first = assessment_request().evidence[0]
+    page = "The lottery is open. It starts on October 5, 2026."
+    captures = [first.model_copy(update={"primary_text": page})]
+    applicability = [
+        update_applicability(
+            applicable_fields=[
+                "registration_status",
+                "registration_open_at",
+            ]
+        )
+    ]
+    keys = ["E1"]
+    if independent_page:
+        captures.append(
+            first.model_copy(
+                update={
+                    "reference": first.reference.model_copy(update={"content_hash": "e" * 64}),
+                    "primary_text": "2026 race entries: The lottery is open.",
+                }
+            )
+        )
+        applicability.append(update_applicability("E2"))
+        keys.append("E2")
+    report = {
+        **empty_report(),
+        "observed_fields": {
+            "registration_status": "open",
+            "registration_open_at": "2026-10-05",
+        },
+        "applicability": applicability,
+        "field_support": [
+            {
+                "field": "registration_status",
+                "quote": "The lottery is open.",
+                "evidence_keys": keys,
+            },
+        ],
+    }
+    typed = AgentOutputSchema(RefreshAssessment).validate_json(json.dumps(report))
+    result = assess_decision(
+        typed,
+        evidence=tuple(captures),
+        context=(
+            FrozenContextField(name="event_date", value="2026-09-27"),
+            FrozenContextField(name="timezone", value="Europe/Berlin"),
+        ),
+    )
+    if independent_page:
+        assert result.decision.proposed_fields.changed_fields == {"registration_status"}
+        assert result.decision.field_support[0].evidence == (captures[1].reference,)
+    else:
+        assert result.decision.action == DecisionAction.INCONCLUSIVE
+        assert result.decision.field_support == ()
+
+
+def test_refresh_registration_href_must_match_the_cited_link():
+    quote = "Public entries: Register now."
+    target = "https://entries.example/register"
+    capture = assessment_request().evidence[0]
+    snapshot = PageSnapshot(
+        source_url=capture.final_url,
+        final_url=capture.final_url,
+        fetched_at=capture.fetched_at,
+        title="Example Marathon",
+        status_code=200,
+        content_type="text/html",
+        normalized_text=quote,
+        primary_text=quote,
+        text_hash=capture.text_hash,
+        links=(PageLink(target, "Register now"), PageLink("https://other.example", "Hotel")),
+    )
+    evidence = CapturedPage(snapshot, capture.reference).as_agent_evidence()
+    report = {
+        **empty_report(),
+        "observed_fields": {"registration_url": target},
+        "applicability": [update_applicability(applicable_fields=["registration_url"])],
+        "field_support": [{"field": "registration_url", "quote": quote, "evidence_keys": ["E1"]}],
+    }
+    result = assess_decision(report, evidence=(evidence,))
+    assert result.decision.proposed_fields.registration_url == target
+    report["observed_fields"]["registration_url"] = "https://other.example"
+    assert assess_decision(report, evidence=(evidence,)).metadata.failure_reason == (
+        "unverified_field_quote"
+    )
+
+
+def test_refresh_removes_unverified_field_and_its_summary_from_a_partial_report():
+    report = valid_update_decision()
+    report["summary"] = "Registration is open. Enter at https://wrong.example."
+    report["observed_fields"]["registration_url"] = "https://wrong.example"
+    report["applicability"][0]["applicable_fields"].append("registration_url")
+    report["field_support"].append(
+        {
+            "field": "registration_url",
+            "quote": "Registration is open.",
+            "evidence_keys": ["E1"],
+        }
+    )
+    report["gap"] = {"purpose": "registration_url", "description": "Locate the entry page."}
+    result = assess_decision(report)
+    assert result.decision.proposed_fields.changed_fields == {"registration_status"}
+    assert "wrong.example" not in result.decision.summary
+    assert result.gap == EvidenceGap.model_validate(report["gap"])
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "quote", "accepted"),
+    [
+        ("event_date", "2031-01-01", "Registration is open.", False),
+        ("event_date", "2027-05-12", "Race on May 21, 2027.", False),
+        ("event_date", "2027-05-12", "Race on May 12, 2027.", True),
+        ("event_date", "2027-05-12", "Race on 12 May 2027.", True),
+        ("event_date", "2027-05-12", "Race on 12.05.2027.", True),
+        ("event_date", "2027-05-12", "Race on 2027-05-12.", True),
+        ("registration_url", "https://other.example/entry", "Registration is open.", False),
+        (
+            "registration_url",
+            "https://other.example/reg",
+            "Use https://other.example/register.",
+            False,
+        ),
+        (
+            "registration_url",
+            "https://other.example/entry",
+            "Use https://other.example/entry.",
+            True,
+        ),
+        ("registration_url", "https://example.com/marathon", "Registration is open.", True),
+        ("registration_url", "https://example.com/marathon", "R", False),
+        ("registration_status", "closed", "終了", True),
+    ],
+)
+def test_refresh_binds_value_to_cited_capture(field, value, quote, accepted):
+    capture = assessment_request().evidence[0].model_copy(update={"primary_text": quote})
+    report = {
+        **empty_report(),
+        "observed_fields": {field: value},
+        "applicability": [update_applicability(applicable_fields=[field])],
+        "field_support": [{"field": field, "quote": quote, "evidence_keys": ["E1"]}],
+    }
+    result = assess_decision(report, evidence=(capture,))
+    if accepted:
+        assert result.decision is not None
+        assert getattr(result.decision.proposed_fields, field) == value
+    else:
+        assert result.metadata.failure_reason == "unverified_field_quote"
+        assert result.decision is None
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda decision: decision.update(field_support=[]),
         lambda decision: decision.update(
             field_support=[
                 {
@@ -1047,7 +1256,6 @@ def test_valid_update_maps_only_known_evidence_keys_to_exact_references() -> Non
         ),
     ],
     ids=[
-        "missing-per-field-support",
         "duplicate-support",
         "unknown-evidence-key",
         "support-field-not-proposed",

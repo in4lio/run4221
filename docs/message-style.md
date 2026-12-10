@@ -192,22 +192,28 @@ Avoid asking users to type confirmation text unless the action is destructive.
 
 ### Source Check
 
-Use this block when evidence matters. Keep local filesystem paths out of Telegram
-messages; show snapshot filenames only. Researcher-created queue records use the same
-compact block in suggestion/update details and again in apply, partial-apply, reject,
-and final new-event confirmations. Show only the bounded evidence summary, HTTPS source,
-capture time, run ID, artifact basename, and short hash prefix; never show raw queue
-markers, absolute paths, or raw audit files.
+Show the source check in researcher-created suggestion and update details, and in
+apply, partial-apply, reject, and final new-event confirmations. Identify each capture
+by its source URL, capture time, artifact filename, and short hash. Number additional
+captures starting at 2.
+
+Include the evidence summary and, when available, the reason the source is trusted.
+List the supported fields and show the organizer's quoted text for each field that has
+a quote. Show each reported conflict on its own line. When space is limited, give the
+run ID, supported fields, and conflicts priority. Keep raw queue markers, local paths,
+and full audit files out of the card.
 
 ```html
 <blockquote><b>Source check</b>
+<b>Run ID</b>: <code>2d1aa0bb-13c1-4f1b-b81f-a7f6b83b62dc</code>
+<b>Supported fields</b>: registration_status
+<b>registration_status quote</b>: General registration is now open.
 <b>Source</b>: https://example.com/race
 <b>Captured</b>: 2026-08-31T14:00:00+00:00
-<b>Evidence</b>: Registration is open.
-<b>Trust</b>: stored approved event source
-<b>Run ID</b>: <code>2d1aa0bb-13c1-4f1b-b81f-a7f6b83b62dc</code>
 <b>Artifact</b>: 20260831T140000Z-page.json
-<b>Hash</b>: <code>bbbbbbbbbbbb</code></blockquote>
+<b>Hash</b>: <code>bbbbbbbbbbbb</code>
+<b>Evidence</b>: Registration is open.
+<b>Trust</b>: stored approved event source</blockquote>
 ```
 
 System-authored suggestions display `<b>From</b>: Researcher worker`. Suggestions from

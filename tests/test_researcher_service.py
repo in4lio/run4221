@@ -184,6 +184,8 @@ def supported_update(
     summary: str = "The captured approved source says registration is open.",
     confidence: float = 0.95,
     evidence_indexes: tuple[int, ...] = (0,),
+    quotes: dict[str, str] | None = None,
+    withdrawn_values: dict[str, str] | None = None,
     conflicts=(),
 ) -> ResearchDecision:
     proposed = proposed_fields or {"registration_status": "open"}
@@ -210,7 +212,13 @@ def supported_update(
                 for reference in references
             ],
             "field_support": [
-                {"field": field, "evidence": references} for field in changed_fields
+                {
+                    "field": field,
+                    "evidence": references,
+                    "quote": (quotes or {}).get(field),
+                    "withdrawn_value": (withdrawn_values or {}).get(field),
+                }
+                for field in changed_fields
             ],
             "conflicts": conflicts,
         }
@@ -247,8 +255,8 @@ def refresh_decision(request) -> ResearchDecision:
     return supported_update(request)
 
 
-def tracked_source(url: str):
-    add_event(event_payload(), database_url=url)
+def tracked_source(url: str, event: EventCreate | None = None):
+    add_event(event or event_payload(), database_url=url)
     return list_due_sources(
         due_before=datetime.now(UTC),
         limit=1,
@@ -538,6 +546,46 @@ def test_refresh_caps_provider_that_uses_more_than_one_search(tmp_path: Path) ->
     assert count_proposed_event_updates(database_url=url) == 0
 
 
+def test_missing_precision_citation_still_routes_post_race_lottery_to_edition_search(tmp_path):
+    url = database_url(tmp_path)
+    source = tracked_source(url)
+    quote = "The lottery opens on 1 October 2027."
+    runner = FakeRunner(
+        fake_result({
+            "gap": None,
+            "summary": quote,
+            "observed_fields": {
+                "registration_open_at": "2027-10-01",
+                "registration_open_precision": "date_only",
+            },
+            "applicability": [update_applicability(applicable_fields=["registration_open_at"])],
+            "field_support": [
+                {"field": "registration_open_at", "evidence_keys": ["E1"], "quote": quote}
+            ],
+        }),
+        fake_result({"candidates": []}, web_search_calls=1),
+    )
+    budget = ResearchBudget(max_wall_time_seconds_per_job=10)
+    worker = ResearcherService(
+        database_url=url,
+        artifacts=ResearchArtifactStore(tmp_path / "runs"),
+        budget=budget,
+        fetch_snapshot=FixtureFetcher({source.url: f"<main><p>{quote}</p></main>"}),
+        agent=ResearchAgentJob(
+            instructions="Assess the captured pages.", prompt_reference="test",
+            budget=budget, runner=runner,
+        ),
+    )
+
+    result = asyncio.run(worker.refresh(source))
+
+    assert result.status.outcome == "inconclusive"
+    _, scout = runner.calls
+    query = json.loads(scout["input"].split("\n", 1)[1])["query"]
+    assert "event_edition" in query and "2027" in query
+    assert count_proposed_event_updates(database_url=url) == 0
+
+
 def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported_update(
     tmp_path: Path,
 ) -> None:
@@ -624,6 +672,11 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
     assert duplicate.conflicting_update_id == updates[0].id
     assert store.read_artifact(duplicate.terminal_reference)["content"]["queue_state"] == "absent"
     assert updates[0].proposed_fields == {"registration_close_at": "2027-09-02"}
+    assert (
+        f"Researcher field support: registration_close_at <- "
+        f"{evidence['artifact_name']}#{evidence['content_hash'][:12]} | "
+        "Standard marathon registration closes on 2 September 2027."
+    ) in updates[0].evidence
     assert find_event(source.event.id, url) == source.event
 
 
@@ -1599,6 +1652,11 @@ def test_refresh_request_respects_search_and_page_caps_without_queue(tmp_path: P
         ("The usual race is paused. A separate replacement takes place next spring.", False),
         ("We have withdrawn the race date of 19 September 2027. No new date has been set.", True),
         (
+            "We have withdrawn the race date of 19 September 2027. "
+            "That date is no longer valid. No new date has been set.",
+            True,
+        ),
+        (
             "Baden Marathon 2027 We have withdrawn the race date of 19 September 2027. "
             "No new race date has been set.",
             True,
@@ -1606,6 +1664,17 @@ def test_refresh_request_respects_search_and_page_caps_without_queue(tmp_path: P
         (
             "We have withdrawn the race date of 19 September 2027. "
             "The race is now on 26 September.",
+            False,
+        ),
+        (
+            "We have withdrawn the race date of 19 September 2027. "
+            "The race is now on 26 September. Registration will reopen later. "
+            "No new date has been set.",
+            False,
+        ),
+        (
+            "We have withdrawn the race date of 19 September 2027. "
+            "Update: the date is now reinstated. No new date has been set.",
             False,
         ),
         (
@@ -1634,7 +1703,8 @@ def test_date_clear_needs_a_retraction_of_the_stored_date(tmp_path, notice, admi
 
     agent = FakeAgent(
         decide=lambda request: supported_update(
-            request, proposed_fields={"clear_fields": ["event_date"]}
+            request, proposed_fields={"clear_fields": ["event_date"]},
+            quotes={"event_date": notice}, withdrawn_values={"event_date": "2027-09-19"},
         )
     )
     result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
@@ -1642,6 +1712,62 @@ def test_date_clear_needs_a_retraction_of_the_stored_date(tmp_path, notice, admi
     assert [row.proposed_fields for row in queue] == ([{"event_date": None}] if admitted else [])
     assert result.status.validation_reason == (None if admitted else "unconfirmed_date_withdrawal")
     assert find_event(source.event.id, db) == source.event
+
+
+@pytest.mark.parametrize(
+    ("quote", "withdrawn", "expected_reason"),
+    [
+        ("No new date has been set.", "2027-09-19", "unconfirmed_date_withdrawal"),
+        ("We withdrew the race date of 19 September 2027.", "2027-09-19",
+         "unconfirmed_date_withdrawal"),
+        ("We withdrew the race date of 19 September 2027. No new date has been set.",
+         "2027-09-18", "withdrawn_value_mismatch"),
+    ],
+)
+def test_withdrawal_needs_both_statements_in_quote_and_exact_stored_value(
+    tmp_path, quote, withdrawn, expected_reason,
+):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    notice = "We withdrew the race date of 19 September 2027. No new date has been set."
+
+    async def fetch(url):
+        return snapshot(url, text=notice, primary_text=notice)
+
+    agent = FakeAgent(decide=lambda request: supported_update(
+        request, proposed_fields={"clear_fields": ["event_date"]},
+        quotes={"event_date": quote}, withdrawn_values={"event_date": withdrawn},
+    ))
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.validation_reason == expected_reason
+    assert count_proposed_event_updates(database_url=db) == 0
+
+
+def test_withdrawal_must_come_from_the_cited_capture(tmp_path):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    registration = "https://baden.example/registration"
+    notice = "We withdrew the race date of 19 September 2027. No new date has been set."
+    reinstated = f"{notice} Update: the original date is now reinstated."
+
+    async def fetch(url):
+        if url == source.url:
+            return snapshot(url, primary_text=notice, links=(
+                PageLink(url=registration, text="Marathon registration"),
+            ))
+        return snapshot(url, primary_text=reinstated)
+
+    agent = FakeAgent(assessments=(
+        refresh_request(),
+        lambda request: supported_update(
+            request, proposed_fields={"clear_fields": ["event_date"]}, evidence_indexes=(1,),
+            quotes={"event_date": notice}, withdrawn_values={"event_date": "2027-09-19"},
+        ),
+    ))
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert len(agent.assessment_calls[-1].evidence) == 2
+    assert result.status.validation_reason == "unconfirmed_date_withdrawal"
+    assert count_proposed_event_updates(database_url=db) == 0
 
 
 @pytest.mark.parametrize("reported_gap", [False, True])
@@ -1729,21 +1855,19 @@ def test_host_routes_observation_and_gap_with_one_capture(tmp_path, purpose, exp
 def test_mismatched_withdrawal_keeps_independent_supported_status(tmp_path):
     db = database_url(tmp_path)
     source = tracked_source(db)
+    date_notice = "We withdrew the race date of 1 September 2027. No new date has been set."
+    registration = "Standard registration is open."
 
     def decide(request):
-        observed = supported_update(
-            request, proposed_fields={"clear_fields": ["event_date"], "registration_status": "open"}
+        return supported_update(
+            request,
+            proposed_fields={"clear_fields": ["event_date"], "registration_status": "open"},
+            quotes={"event_date": date_notice, "registration_status": registration},
+            withdrawn_values={"event_date": "2027-09-01"},
         )
-        support = tuple(
-            item.model_copy(update={"withdrawn_value": "2027-09-01"})
-            if item.field.value == "event_date"
-            else item
-            for item in observed.field_support
-        )
-        return observed.model_copy(update={"field_support": support})
 
     async def fetch(url):
-        return snapshot(url)
+        return snapshot(url, primary_text=f"{registration} {date_notice}")
 
     result = asyncio.run(
         service(tmp_path, url=db, agent=FakeAgent(decide=decide), fetch=fetch).refresh(source)
@@ -2812,10 +2936,18 @@ def test_wrong_edition_routes_to_search_without_a_model_gap(tmp_path):
             }],
         })
 
+    def mixed_editions(request):
+        accepted = supported_update(
+            request, evidence_indexes=(1,), quotes={"registration_status": "Registration is open."}
+        )
+        return accepted.model_copy(update={
+            "applicability": (*wrong_edition(request).applicability, *accepted.applicability),
+        })
+
     agent = FakeAgent(
         candidates=(ResearchCandidate(source_url=archived, title="2027 edition", snippet="Race"),),
         assessments=(
-            wrong_edition, lambda request: supported_update(request, evidence_indexes=(1,)),
+            wrong_edition, mixed_editions,
         ),
     )
     fetched = []
@@ -2825,7 +2957,7 @@ def test_wrong_edition_routes_to_search_without_a_model_gap(tmp_path):
         if address == source.url:
             return snapshot(
                 address, title="Baden Marathon 2028", primary_text="Baden Marathon 2028",
-                links=(PageLink(url="https://baden.example/event-merchandise", text="Race shop"),),
+                links=(PageLink(url="https://baden.example/races/2027", text="2027 marathon"),),
             )
         return snapshot(address, primary_text="Baden Marathon 2027. Registration is open.")
 
@@ -2836,20 +2968,162 @@ def test_wrong_edition_routes_to_search_without_a_model_gap(tmp_path):
     assert fetched == [source.url, archived]
 
 
-@pytest.mark.parametrize(("opening", "search"), [
-    ("2027-10-01", True), ("2027-10", True), ("2027-09-19", False),
-    ("2027-09-20T01:00:00+06:00", False),
+def test_edition_search_does_not_follow_generic_links_when_scout_finds_nothing(tmp_path):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    quote = "Registration closes on 1 October 2027."
+    agent = FakeAgent(decide=lambda request: supported_update(
+        request, proposed_fields={"registration_close_at": "2027-10-01"},
+        quotes={"registration_close_at": quote},
+    ))
+    fetched = []
+
+    async def fetch(url):
+        fetched.append(url)
+        return snapshot(url, primary_text=quote, links=(
+            PageLink(url="https://baden.example/registration", text="Marathon registration"),
+        ))
+
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.outcome == "inconclusive"
+    assert agent.call_order == ["assess", "scout"]
+    assert fetched == [source.url]
+    assert count_proposed_event_updates(database_url=db) == 0
+
+
+@pytest.mark.parametrize(("evidence_index", "expected"), [(0, "inconclusive"), (1, "no_change")])
+def test_post_race_capture_cannot_later_confirm_no_change(tmp_path, evidence_index, expected):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(event_payload(), registration_status="closed"))
+    archive = "https://baden.example/archive/2027/marathon"
+    quote = "Registration closes on 1 October 2027."
+    agent = FakeAgent(
+        candidates=(ResearchCandidate(source_url=archive, title="2027 marathon", snippet="Entry"),),
+        assessments=(
+            lambda request: supported_update(
+                request, proposed_fields={"registration_close_at": "2027-10-01"},
+                quotes={"registration_close_at": quote},
+            ),
+            lambda request: supported_no_change(request, evidence_index=evidence_index),
+        ),
+    )
+
+    async def fetch(url):
+        body = quote if url == source.url else "Baden Marathon 2027 registration is closed."
+        return snapshot(url, primary_text=body)
+
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.outcome == expected
+    assert agent.call_order == ["assess", "scout", "assess"]
+    assert count_proposed_event_updates(database_url=db) == 0
+
+
+@pytest.mark.parametrize(("field", "value", "search"), [
+    ("registration_open_at", "2027-10-01", True),
+    ("registration_close_at", "2027-10-01", True),
+    ("registration_open_at", "2027-10", True),
+    ("registration_open_at", "2027-09", False),
+    ("registration_open_at", "2027-09-19", False),
+    ("registration_open_at", "2027-09-20T01:00:00+06:00", False),
+    ("registration_close_at", "2027-09-19T23:30:00+00:00", True),
+    ("registration_close_at", "1 October 2027", True),
+    ("registration_open_at", "01.10.2027", True),
+    ("registration_close_at", "2027-10-01T10:00 CEST", True),
+    ("registration_open_at", "2028", True),
+    ("registration_open_at", "2027-09-31", True),
+    ("registration_open_at", "2027-09-18X10:00", True),
 ])
-def test_edition_check_compares_registration_to_local_race_day(tmp_path, opening, search):
+def test_edition_check_compares_registration_to_local_race_day(tmp_path, field, value, search):
     url = database_url(tmp_path)
     source = tracked_source(url)
+    quote = f"Baden Marathon registration window: {value}."
     agent = FakeAgent(decide=lambda request: supported_update(
-        request, proposed_fields={"registration_open_at": opening},
+        request, proposed_fields={field: value}, quotes={field: quote},
     ))
 
     async def fetch(address):
-        return snapshot(address, primary_text="Baden Marathon registration.")
+        return snapshot(address, primary_text=quote)
 
     result = asyncio.run(service(tmp_path, url=url, agent=agent, fetch=fetch).refresh(source))
     assert bool(agent.scout_calls) is search
     assert result.status.outcome == ("inconclusive" if search else "proposal_created")
+    assert [row.proposed_fields for row in list_proposed_event_updates(database_url=url)] == (
+        [] if search else [{field: value}]
+    )
+
+
+@pytest.mark.parametrize(("race_day", "timezone", "opening", "purpose"), [
+    (None, "Europe/Berlin", "September sometime", "registration_timing"),
+    ("2027-09-19", "Invalid/Zone", "2027-09-19T23:30:00+00:00", "event_edition"),
+])
+def test_unknown_chronology_requires_better_evidence(
+    tmp_path, race_day, timezone, opening, purpose,
+):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(event_payload(), event_date=race_day, timezone=timezone))
+    quote = f"Registration opens {opening}."
+    agent = FakeAgent(decide=lambda request: supported_update(
+        request, proposed_fields={"registration_open_at": opening},
+        quotes={"registration_open_at": quote},
+    ))
+
+    async def fetch(url):
+        return snapshot(url, primary_text=quote)
+
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.outcome == "inconclusive"
+    assert purpose in agent.scout_calls[0].query
+    assert count_proposed_event_updates(database_url=db) == 0
+
+
+@pytest.mark.parametrize(("stored", "race", "expected"), [
+    ("2027-09-19", "2027-09-26", "proposal_created"),
+    ("2027-09-19", "2028-09-26", "inconclusive"),
+    (None, "2027-09-19", "inconclusive"),
+])
+def test_registration_window_uses_proposed_race_day_within_tracked_edition(
+    tmp_path, stored, race, expected,
+):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(event_payload(), event_date=stored))
+    fields = {"registration_close_at": "2027-09-20", "event_date": race}
+    quote = f"Registration closes on 2027-09-20 for the race on {race}."
+    agent = FakeAgent(decide=lambda request: supported_update(
+        request, proposed_fields=fields, quotes=dict.fromkeys(fields, quote),
+    ))
+
+    async def fetch(url):
+        return snapshot(url, primary_text=quote)
+
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.outcome == expected
+    assert [row.proposed_fields for row in list_proposed_event_updates(database_url=db)] == (
+        [fields] if expected == "proposal_created" else []
+    )
+
+
+@pytest.mark.parametrize(("stored_date", "fields", "title", "expected"), [
+    ("2027-09-19", {"event_date": "2027-09-19"}, "Baden Marathon 2027", "no_change"),
+    ("2027-09-19", {"event_date": "2027-09-19"}, "Baden Half Marathon 2027", "inconclusive"),
+    (None, {"clear_fields": ["event_date"]}, "Baden Marathon", "inconclusive"),
+])
+def test_no_change_requires_positive_confirmation_of_stored_value(
+    tmp_path, stored_date, fields, title, expected,
+):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(event_payload(), event_date=stored_date))
+    quote = (
+        "The event is on September 19, 2027." if stored_date
+        else "We withdrew the race date of 19 September 2027. No new date has been set."
+    )
+    agent = FakeAgent(decide=lambda request: supported_update(
+        request, proposed_fields=fields, quotes={"event_date": quote},
+        withdrawn_values={} if stored_date else {"event_date": "2027-09-19"},
+    ))
+
+    async def fetch(url):
+        return snapshot(url, text=quote, primary_text=quote, title=title)
+
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert result.status.outcome == expected
+    assert count_proposed_event_updates(database_url=db) == 0

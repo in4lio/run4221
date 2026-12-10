@@ -4,10 +4,9 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import date
 from typing import Protocol
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
@@ -40,7 +39,11 @@ from run4221.researcher.agent import (
     ScoutRunResult,
 )
 from run4221.researcher.artifacts import ResearchArtifactStore
-from run4221.researcher.policy import source_domain
+from run4221.researcher.policy import (
+    registration_window_is_invalid,
+    source_domain,
+    tracked_race_day,
+)
 from run4221.researcher.schemas import (
     ArtifactReference,
     AssessmentVerdict,
@@ -324,7 +327,7 @@ class ResearcherService:
         seen_gaps: set[str] = set()
         successful_captures = 1
         completed_web_searches = 0
-        post_race_sources: set[ArtifactReference] = set()
+        invalid_window_sources: set[ArtifactReference] = set()
 
         while True:
             assessment = await self.agent.assess(
@@ -338,7 +341,7 @@ class ResearcherService:
             if assessment.state is not AgentRunState.SUCCEEDED:
                 return await self._finish_agent_outcome(run_id, source.url, assessment)
             evidence_gap = assessment.gap
-            wrong_edition = False
+            needs_targeted_search = False
             if assessment.decision is not None:
                 try:
                     decision = ResearchDecision.model_validate(
@@ -352,26 +355,32 @@ class ResearcherService:
                         RunOutcome.INCONCLUSIVE,
                         "Terminal decision failed host schema validation.",
                     )
-                post_race_sources.update(_post_race_registration_sources(decision, frozen_event))
+                invalid_window_sources.update(_invalid_registration_sources(decision, frozen_event))
                 editions = {item.event_edition for item in decision.applicability}
                 claimed_sources = {
                     ref for item in decision.field_support for ref in item.evidence
                 }
                 if decision.action is DecisionAction.NO_CHANGE:
                     claimed_sources.update(decision.evidence)
-                wrong_edition = (
+                needs_targeted_search = (
                     frozen_event.event_date is not None
                     and AssessmentVerdict.REJECTED in editions
                     and AssessmentVerdict.CONFIRMED not in editions
-                ) or not post_race_sources.isdisjoint(claimed_sources)
-                if wrong_edition:
-                    evidence_gap = EvidenceGap(
-                        purpose=EvidenceRequestPurpose.EVENT_EDITION,
-                        description=f"Find the {frozen_event.event_date[:4]} race edition.",
-                    )
-                observed = decision.proposed_fields
-                if evidence_gap and not _needs_followup(evidence_gap, decision, frozen_fields):
+                ) or not invalid_window_sources.isdisjoint(claimed_sources)
+                if needs_targeted_search:
+                    if frozen_event.event_date:
+                        evidence_gap = EvidenceGap(
+                            purpose=EvidenceRequestPurpose.EVENT_EDITION,
+                            description=f"Find the {frozen_event.event_date[:4]} race edition.",
+                        )
+                    else:
+                        evidence_gap = EvidenceGap(
+                            purpose=EvidenceRequestPurpose.REGISTRATION_TIMING,
+                            description="Find a dated registration window for the tracked race.",
+                        )
+                elif evidence_gap and not _needs_followup(evidence_gap, decision, frozen_fields):
                     evidence_gap = None
+                observed = decision.proposed_fields
                 if (
                     evidence_gap is None
                     and len(captures) == 1
@@ -443,7 +452,9 @@ class ResearcherService:
             )
             candidate_urls = linked_candidate_urls
             search_limit = min(MAX_REFRESH_WEB_SEARCHES, self.budget.max_web_searches_per_job)
-            if not candidate_urls or (wrong_edition and completed_web_searches < search_limit):
+            if not candidate_urls or (
+                needs_targeted_search and completed_web_searches < search_limit
+            ):
                 if completed_web_searches >= search_limit:
                     return await self._finish_without_queue(
                         run_id,
@@ -1379,15 +1390,19 @@ def _supports_date_withdrawal(
         statements = [
             sentence.rstrip(".").strip() for sentence in re.split(r"(?<=[.!?])\s+", primary)
         ]
-        if not unscheduled.fullmatch(statements[-1]):
+        if len(statements) < 2 or not unscheduled.fullmatch(statements[-1]):
             continue
         if support.quote and statements[-1] not in support.quote:
             continue
-        for statement in statements[:-1]:
-            if retraction.fullmatch(statement) and (
-                support.quote is None or statement in support.quote
-            ):
-                return True
+        # A redundant confirmation of the withdrawal can separate the two sentences.
+        # Any other intervening or later statement could change the schedule.
+        before_unscheduled = statements[:-1]
+        if before_unscheduled[-1].casefold() == "that date is no longer valid":
+            before_unscheduled.pop()
+        if before_unscheduled and retraction.fullmatch(before_unscheduled[-1]) and (
+            support.quote is None or before_unscheduled[-1] in support.quote
+        ):
+            return True
     return False
 
 
@@ -1464,6 +1479,7 @@ class CapturedPage:
             normalized_text=self.snapshot.normalized_text,
             primary_text=self.snapshot.primary_text,
             chrome_text=self.snapshot.chrome_text,
+            links=self.snapshot.links,
             text_hash=self.snapshot.text_hash,
         )
 
@@ -1499,17 +1515,14 @@ def _event_context(event: TrackedEvent, approved_source_url: str) -> tuple[Froze
     return tuple(FrozenContextField(name=name, value=str(value)) for name, value in values.items())
 
 
-def _post_race_registration_sources(
+def _invalid_registration_sources(
     decision: ResearchDecision, event: TrackedEvent
 ) -> set[ArtifactReference]:
-    """Registration after the tracked race cannot establish that edition's window."""
+    """Withhold unparseable windows and windows later than the local race day."""
     observed = decision.proposed_fields
-    if not event.event_date or observed is None:
+    if observed is None:
         return set()
-    # Allow a supported date correction within the tracked edition.
-    race_day = event.event_date
-    if observed.event_date and observed.event_date[:4] == race_day[:4]:
-        race_day = observed.event_date
+    race_day = tracked_race_day(event.event_date, observed.event_date)
     sources: set[ArtifactReference] = set()
     for support in decision.field_support:
         if support.field not in {
@@ -1517,17 +1530,8 @@ def _post_race_registration_sources(
         }:
             continue
         value = getattr(observed, support.field.value)
-        if not value:
-            continue
-        try:
-            # For a month-only value, even its earliest possible day must be too late.
-            when = datetime.fromisoformat(value + "-01" if len(value) == 7 else value)
-            if when.tzinfo is not None:
-                when = when.astimezone(ZoneInfo(event.timezone))
-            if when.date() > date.fromisoformat(race_day):
-                sources.update(support.evidence)
-        except (ValueError, ZoneInfoNotFoundError):
-            continue
+        if value and registration_window_is_invalid(value, race_day, event.timezone):
+            sources.update(support.evidence)
     return sources
 
 
