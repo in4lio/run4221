@@ -192,9 +192,7 @@ class AssessmentRequest(ResearchSchema):
         tuple[CapturedSnapshotEvidence, ...],
         Field(min_length=1, max_length=8),
     ]
-    # Host-side budget hint, never serialized for the model: a first profile
-    # assessment reserves budget for a potential locate scout plus one more
-    # assessment so a verbose first pass cannot starve the locate flow.
+    # Host-only hint for an initial assessment that may need a scout and reassessment.
     reserve_continuation: bool = False
 
 
@@ -228,6 +226,15 @@ class AgentRunMetadata:
     attempted_action: str | None = None
     attempted_fields: tuple[str, ...] | None = None
     attempted_evidence_keys: tuple[str, ...] | None = None
+    output_token_limit: int | None = None
+
+    @property
+    def output_was_truncated(self) -> bool:
+        return self.stop_reason in {"length", "max_output_tokens"} or (
+            self.stop_reason == "incomplete"
+            and self.output_token_limit is not None
+            and self.output_tokens == self.output_token_limit
+        )
 
 
 @dataclass(frozen=True)
@@ -345,16 +352,9 @@ class ResearchAgentJob:
                 timeout=limits.wall_time_seconds,
             )
         except Exception as error:
-            return self._scout_error(
-                error,
-                observations=observations,
-                preserve_assessment_reserve=True,
-            )
+            return self._scout_error(error, observations=observations)
 
-        metadata, cap = self._observe_result(
-            result,
-            preserve_assessment_reserve=True,
-        )
+        metadata, cap = self._observe_result(result)
         if cap is not None:
             return ScoutRunResult(
                 state=AgentRunState.CAPPED,
@@ -385,12 +385,12 @@ class ResearchAgentJob:
     async def assess(self, request: AssessmentRequest) -> AssessmentRunResult:
         if not isinstance(request, AssessmentRequest):
             raise TypeError("assess requires an AssessmentRequest.")
-        # A locate continuation needs a scout call plus one more assessment.
-        reserved_followups = 2 if request.reserve_continuation else 0
+        reserve = request.reserve_continuation
         try:
             limits = self.budget.limits_for_call(
                 needs_web_search=False,
-                reserve_followups=reserved_followups,
+                reserve_followups=(2 if request.mode == "profile" and reserve else 0),
+                plan_refresh_search=request.mode == "refresh" and reserve,
             )
         except BudgetExhausted as error:
             return AssessmentRunResult(
@@ -422,14 +422,9 @@ class ResearchAgentJob:
                 error,
                 request=request,
                 observations=observations,
-                preserve_followups=reserved_followups,
             )
 
-        metadata, cap = self._observe_result(
-            result,
-            preserve_assessment_reserve=request.reserve_continuation,
-            preserved_followups=max(1, reserved_followups),
-        )
+        metadata, cap = self._observe_result(result)
         raw_outcome = getattr(result, "final_output", None)
         metadata = _attempt_metadata(metadata, request.mode, raw_outcome)
         if cap is not None:
@@ -441,7 +436,7 @@ class ResearchAgentJob:
         if metadata.stop_reason in {"length", "max_output_tokens", "incomplete", "content_filter"}:
             reason = (
                 "provider_output_truncated"
-                if metadata.stop_reason in {"length", "max_output_tokens"}
+                if metadata.output_was_truncated
                 else "unknown"
             )
             return AssessmentRunResult(
@@ -542,13 +537,7 @@ class ResearchAgentJob:
             ),
         )
 
-    def _observe_result(
-        self,
-        result: Any,
-        *,
-        preserve_assessment_reserve: bool = False,
-        preserved_followups: int = 1,
-    ) -> tuple[AgentRunMetadata, BudgetCap | None]:
+    def _observe_result(self, result: Any) -> tuple[AgentRunMetadata, BudgetCap | None]:
         raw_responses = tuple(getattr(result, "raw_responses", ()) or ())
         metadata = self._response_metadata(raw_responses)
         cap = self.budget.record(
@@ -557,8 +546,6 @@ class ResearchAgentJob:
                 web_searches=metadata.web_search_calls,
                 output_tokens=metadata.output_tokens,
             ),
-            preserve_assessment_reserve=preserve_assessment_reserve,
-            preserved_followups=preserved_followups,
         )
         return metadata, cap
 
@@ -575,6 +562,7 @@ class ResearchAgentJob:
                 if isinstance((response_id := getattr(response, "response_id", None)), str)
                 and response_id
             ),
+            output_token_limit=self.budget.call_token_limit,
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             total_tokens=usage.get("total_tokens"),
@@ -594,7 +582,6 @@ class ResearchAgentJob:
         self,
         error: BaseException,
         *,
-        preserve_assessment_reserve: bool,
         observations: _RunResponses,
     ) -> ScoutRunResult:
         metadata = self._response_metadata(tuple(observations.responses))
@@ -603,7 +590,6 @@ class ResearchAgentJob:
             observation=BudgetObservation(
                 metadata.model_responses or 1, metadata.web_search_calls, metadata.output_tokens
             ),
-            preserve_assessment_reserve=preserve_assessment_reserve,
         )
         return ScoutRunResult(
             state=state,
@@ -618,7 +604,6 @@ class ResearchAgentJob:
         *,
         request: AssessmentRequest,
         observations: _RunResponses,
-        preserve_followups: int = 0,
     ) -> AssessmentRunResult:
         metadata = self._response_metadata(tuple(observations.responses))
         state, error_code = self._classify_error(
@@ -628,8 +613,6 @@ class ResearchAgentJob:
                 web_searches=metadata.web_search_calls,
                 output_tokens=metadata.output_tokens,
             ),
-            preserve_assessment_reserve=preserve_followups > 0,
-            preserved_followups=max(1, preserve_followups),
         )
         payload = observations.final_outcome(request.mode)
         metadata = _attempt_metadata(metadata, request.mode, payload)
@@ -637,7 +620,7 @@ class ResearchAgentJob:
             metadata = replace(metadata, stop_reason="length")
         if state is AgentRunState.CAPPED:
             reason = "job_budget_exhausted"
-        elif metadata.stop_reason in {"length", "max_output_tokens"}:
+        elif metadata.output_was_truncated:
             reason = "provider_output_truncated"
         elif isinstance(error, ModelBehaviorError):
             reason = "unknown"
@@ -664,15 +647,11 @@ class ResearchAgentJob:
         error: BaseException,
         *,
         observation: BudgetObservation,
-        preserve_assessment_reserve: bool = False,
-        preserved_followups: int = 1,
     ) -> tuple[AgentRunState, str]:
         turn_limit = isinstance(error, MaxTurnsExceeded)
         self.budget.record_failed_call(
             observation,
             exhaust_turns=turn_limit,
-            preserve_assessment_reserve=preserve_assessment_reserve,
-            preserved_followups=preserved_followups,
         )
         if isinstance(error, BudgetExhausted):
             return AgentRunState.CAPPED, error.cap.value
@@ -1100,7 +1079,7 @@ class _RunResponses(RunHooks):
 
 
 def _validation_failure(error: Exception, metadata: AgentRunMetadata) -> str:
-    if metadata.stop_reason in {"max_output_tokens", "length"}:
+    if metadata.output_was_truncated:
         return "provider_output_truncated"
     if metadata.stop_reason in {"incomplete", "content_filter"}:
         return "unknown"

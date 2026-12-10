@@ -591,8 +591,9 @@ def test_missing_precision_citation_still_routes_post_race_lottery_to_edition_se
     assert len(audit["suspect_sources"]) == 1
 
 
+@pytest.mark.parametrize("clipped", [False, True])
 def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported_update(
-    tmp_path: Path,
+    tmp_path: Path, clipped: bool,
 ) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)
@@ -612,6 +613,7 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
         source_url=followup_url,
         title="Baden Marathon registration",
         snippet="Kids & Youth appears only in this untrusted ranking hint.",
+        event_date="2027-09-20",  # The scout puts the race a day later than the record.
     )
     update = {
         "gap": None,
@@ -629,18 +631,21 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
     store = ResearchArtifactStore(tmp_path / "runs")
 
     def replay() -> ResearchJobResult:
+        first = fake_result({
+            "observed_fields": None, "field_support": [],
+            "summary": "No deadline in the overview.",
+            "gap": {
+                "purpose": "registration_timing",
+                "description": "The overview omits the standard entry deadline.",
+            },
+        })
+        if clipped:
+            first = fake_result(
+                {"observed_fields": {"registration_status": "open"}}, output_tokens=616
+            )
+            first.raw_responses[0].output.append({"type": "message", "status": "incomplete"})
         runner = FakeRunner(
-            fake_result(
-                {
-                    "observed_fields": None,
-                    "field_support": [],
-                    "summary": "No deadline in the overview.",
-                    "gap": {
-                        "purpose": "registration_timing",
-                        "description": "The overview omits the standard entry deadline.",
-                    },
-                }
-            ),
+            first,
             fake_result({"candidates": [candidate]}, web_search_calls=1),
             fake_result(update),
         )
@@ -656,7 +661,10 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
                 runner=runner,
             ),
         )
-        return asyncio.run(worker.refresh(source))
+        result = asyncio.run(worker.refresh(source))
+        limits = [call["starting_agent"].model_settings.max_tokens for call in runner.calls]
+        assert limits == ([616, 616, 1360] if clipped else [616, 1208, 1952])
+        return result
 
     result = replay()
     assert result.status.outcome == "proposal_created"
@@ -962,6 +970,12 @@ def test_refresh_searches_and_captures_bounded_official_followups(tmp_path: Path
                 source_url="https://baden.example/kids-and-youth/mini-marathon",
                 title="Mini Marathon registration",
                 snippet="Registration for children.",
+            ),
+            ResearchCandidate(
+                source_url="https://baden.example/previous-edition",
+                event_date="2026-09-19",
+                title="Earlier edition",
+                snippet="Previous marathon.",
             ),
             ResearchCandidate(
                 source_url=registration_url,

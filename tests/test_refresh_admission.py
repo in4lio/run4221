@@ -40,7 +40,7 @@ def report(observed, quotes, *, key="E1"):
     }
 
 
-def refresh(tmp_path, text, assessment, *, followup=None, event=None):
+def refresh(tmp_path, text, assessment, *, followup=None, event=None, candidate_date=None):
     """The provider outputs are scripted. Capture, resolution and queue admission are real."""
     url = database_url(tmp_path)
     source = tracked_source(url, event)
@@ -53,6 +53,7 @@ def refresh(tmp_path, text, assessment, *, followup=None, event=None):
             "source_url": DETAIL_URL,
             "title": "Baden Marathon",
             "snippet": "Entry details",
+            "event_date": candidate_date,
         }
         outputs.extend(
             [
@@ -85,6 +86,22 @@ def refresh(tmp_path, text, assessment, *, followup=None, event=None):
     assert result.status.status in {"skipped", "succeeded"}
     updates = list_proposed_event_updates(event_id=source.event.id, database_url=url)
     return result.status.outcome, [update.proposed_fields for update in updates], queries
+
+
+@pytest.mark.parametrize(("observed_date", "expected"), [
+    ("2027-09-21", [{"event_date": "2027-09-21"}]),
+    ("2027-09-20", []),
+])
+def test_scout_day_discrepancy_requires_the_captured_race_date(tmp_path, observed_date, expected):
+    first = {**empty_report(), "gap": {"purpose": "event_date", "description": "Find race day."}}
+    text = "The Baden Marathon takes place on 21 September 2027."
+    outcome, updates, _ = refresh(
+        tmp_path, "Baden Marathon 2027", first,
+        followup=(text, report({DATE: observed_date}, {DATE: text}, key="E2")),
+        candidate_date="2027-09-20",
+    )
+    assert updates == expected
+    assert outcome == ("proposal_created" if expected else "inconclusive")
 
 
 def unscoped_conflict():

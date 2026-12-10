@@ -376,6 +376,58 @@ def test_scout_boundary_is_mode_aware() -> None:
         assert call["starting_agent"].model_settings.extra_args == {"max_tool_calls": 1}
 
 
+@pytest.mark.parametrize("measured", [False, True])
+def test_refresh_allocations_survive_fully_spent_or_unmetered_calls(measured):
+    runner = FakeRunner(
+        fake_result(empty_report(), output_tokens=616 if measured else None),
+        fake_result(ScoutOutput(candidates=()), output_tokens=616 if measured else None),
+        fake_result(empty_report(), output_tokens=768 if measured else None),
+    )
+    job = ResearchAgentJob(
+        instructions="Use captured evidence.", prompt_reference="test",
+        budget=ResearchBudget(), runner=runner,
+    )
+    first = assessment_request().model_copy(update={"reserve_continuation": True})
+    scout = ScoutRequest(
+        mode="refresh", query="Race edition", approved_source_url="https://race.test"
+    )
+    assert asyncio.run(job.assess(first)).state is AgentRunState.SUCCEEDED
+    assert asyncio.run(job.scout(scout)).state is AgentRunState.SUCCEEDED
+    assert asyncio.run(job.assess(assessment_request())).state is AgentRunState.SUCCEEDED
+    assert asyncio.run(job.assess(assessment_request())).error_code == "output_token_budget"
+    assert [c["starting_agent"].model_settings.max_tokens for c in runner.calls] == [616, 616, 768]
+
+
+def test_refresh_rejects_usage_over_the_first_call_allowance():
+    runner = FakeRunner(fake_result(empty_report(), output_tokens=617))
+    job = ResearchAgentJob(
+        instructions="Use captured evidence.", prompt_reference="test",
+        budget=ResearchBudget(), runner=runner,
+    )
+    request = assessment_request().model_copy(update={"reserve_continuation": True})
+    result = asyncio.run(job.assess(request))
+    assert result.error_code == "output_token_budget"
+    assert result.decision is None
+    assert job.budget.remaining_output_tokens == 2000 - 617
+
+
+@pytest.mark.parametrize("limits", [
+    {"max_agent_turns_per_job": 2}, {"max_web_searches_per_job": 0},
+    {"max_output_tokens_per_job": 256},
+])
+def test_refresh_initial_assessment_can_use_its_budget_when_search_will_not_fit(limits):
+    runner = FakeRunner(fake_result(empty_report()))
+    budget = ResearchBudget(**limits)
+    job = ResearchAgentJob(
+        instructions="Use captured evidence.", prompt_reference="test",
+        budget=budget, runner=runner,
+    )
+    request = assessment_request().model_copy(update={"reserve_continuation": True})
+    assert asyncio.run(job.assess(request)).state is AgentRunState.SUCCEEDED
+    settings = runner.calls[0]["starting_agent"].model_settings
+    assert settings.max_tokens == budget.max_output_tokens_per_job
+
+
 def test_profile_first_assessment_reserves_budget_for_locate_and_second_assessment() -> None:
     # A verbose (unmetered) first assessment must still leave the locate scout
     # and the follow-up assessment their reserves instead of starving them.
@@ -1665,14 +1717,16 @@ def test_turn_budget_stops_before_another_sdk_call() -> None:
 
 
 @pytest.mark.parametrize(
-    ("finish", "reason"),
+    ("finish", "used", "reason"),
     [
-        ("max_output_tokens", "provider_output_truncated"),
-        ("completed", "invalid_structure"),
-        ("incomplete", "unknown"),
+        ("max_output_tokens", 128, "provider_output_truncated"),
+        ("completed", 128, "invalid_structure"),
+        ("incomplete", 127, "unknown"),
+        ("incomplete", 128, "provider_output_truncated"),
+        ("content_filter", 128, "unknown"),
     ],
 )
-def test_sdk_parse_failure_retains_usage_and_safe_identifiers(finish, reason) -> None:
+def test_sdk_parse_failure_retains_usage_and_safe_identifiers(finish, used, reason) -> None:
     # Invoke the SDK lifecycle callback as the real runner does, before it
     # validates final output and discards payload-bearing error details.
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -1681,7 +1735,7 @@ def test_sdk_parse_failure_retains_usage_and_safe_identifiers(finish, reason) ->
         "observed_fields": {"event_date": "2027-10-01", "not-a-field": "sensitive text"},
         "applicability": [{"evidence_key": "E1"}, {"evidence_key": "sensitive text"}],
     }
-    response = fake_result(None, output_tokens=128).raw_responses[0]
+    response = fake_result(None, output_tokens=used).raw_responses[0]
     response.raw_usage["output_tokens_details"] = {"reasoning_tokens": 81}
     response.output = [
         ResponseOutputMessage(
@@ -1696,7 +1750,7 @@ def test_sdk_parse_failure_retains_usage_and_safe_identifiers(finish, reason) ->
             ],
         )
     ]
-    if finish == "max_output_tokens":
+    if finish in {"max_output_tokens", "content_filter"}:
         response.incomplete_details = SimpleNamespace(reason=finish)
 
     class ParseFailureRunner:
@@ -1715,7 +1769,8 @@ def test_sdk_parse_failure_retains_usage_and_safe_identifiers(finish, reason) ->
     assert result.metadata.failure_reason == reason
     assert result.metadata.attempted_fields == ("event_date",)
     assert result.metadata.attempted_evidence_keys == ("E1",)
-    assert result.metadata.output_tokens == 128
+    assert result.metadata.output_tokens == used
+    assert result.metadata.output_token_limit == 128
     assert result.metadata.reasoning_tokens == 81
     assert result.metadata.model_responses == result.metadata.runner_calls == 1
     assert "sensitive text" not in repr(result)

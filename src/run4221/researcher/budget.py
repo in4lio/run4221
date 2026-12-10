@@ -56,18 +56,17 @@ class JobBudgetTracker:
         self.remaining_web_searches = budget.max_web_searches_per_job
         self.remaining_output_tokens = budget.max_output_tokens_per_job
         self.remaining_retries = budget.max_retries_per_job
+        self.call_token_limit = 0
+        self._reserved_turns = 0
 
     def limits_for_call(
         self,
         *,
         needs_web_search: bool,
         reserve_followups: int = 0,
+        plan_refresh_search: bool = False,
     ) -> ProviderCallLimits:
-        """Bound one provider call, holding back budget for `reserve_followups` calls.
-
-        A refresh scout reserves one follow-up (its assessor); the first profile
-        assessment reserves two (a potential locate scout plus its assessor).
-        """
+        """Bound the next call and keep unissued tokens for later steps in this job."""
 
         wall_time_seconds = self._deadline - self._clock()
         if wall_time_seconds <= 0:
@@ -82,9 +81,19 @@ class JobBudgetTracker:
         max_turns = self.remaining_turns
         max_output_tokens = self.remaining_output_tokens
         max_retries = self.remaining_retries
+        assessment_reserve = self._assessment_output_reserve()
+        reserved_tokens = reserve_followups * assessment_reserve
+        if plan_refresh_search and self.remaining_web_searches and max_turns >= 3:
+            # Split the allowance before the final assessment between the first pass
+            # and the scout. Unused tokens carry over to the next call.
+            scout_reserve = min(assessment_reserve, (max_output_tokens - assessment_reserve) // 2)
+            reserved_seconds = 2 * self._assessment_wall_time_reserve()
+            if scout_reserve >= 128 and wall_time_seconds > reserved_seconds:
+                reserve_followups = 2
+                reserved_tokens = scout_reserve + assessment_reserve
         if reserve_followups > 0:
             max_turns -= reserve_followups
-            max_output_tokens -= reserve_followups * self._assessment_output_reserve()
+            max_output_tokens -= reserved_tokens
             wall_time_seconds -= reserve_followups * self._assessment_wall_time_reserve()
             if max_turns <= 0:
                 raise BudgetExhausted(BudgetCap.TURNS)
@@ -97,6 +106,8 @@ class JobBudgetTracker:
             self.remaining_retries = reserved_retries
         else:
             self.remaining_retries = 0
+        self.call_token_limit = max_output_tokens
+        self._reserved_turns = reserve_followups
         return ProviderCallLimits(
             max_turns=max_turns,
             max_output_tokens=max_output_tokens,
@@ -105,19 +116,13 @@ class JobBudgetTracker:
             wall_time_seconds=wall_time_seconds,
         )
 
-    def record(
-        self,
-        observation: BudgetObservation,
-        *,
-        preserve_assessment_reserve: bool = False,
-        preserved_followups: int = 1,
-    ) -> BudgetCap | None:
+    def record(self, observation: BudgetObservation) -> BudgetCap | None:
         turns = max(1, observation.turns)
         turn_overrun = turns > self.remaining_turns
         search_overrun = observation.web_searches > self.remaining_web_searches
         token_overrun = (
             observation.output_tokens is not None
-            and observation.output_tokens > self.remaining_output_tokens
+            and observation.output_tokens > self.call_token_limit
         )
 
         self.remaining_turns = max(0, self.remaining_turns - turns)
@@ -125,20 +130,11 @@ class JobBudgetTracker:
             0,
             self.remaining_web_searches - max(0, observation.web_searches),
         )
-        if observation.output_tokens is None:
-            self.remaining_output_tokens = (
-                min(
-                    self.remaining_output_tokens,
-                    preserved_followups * self._assessment_output_reserve(),
-                )
-                if preserve_assessment_reserve
-                else 0
-            )
-        else:
-            self.remaining_output_tokens = max(
-                0,
-                self.remaining_output_tokens - max(0, observation.output_tokens),
-            )
+        # Missing usage costs the full issued allowance, including on an SDK error.
+        used = observation.output_tokens
+        if used is None:
+            used = self.call_token_limit
+        self.remaining_output_tokens = max(0, self.remaining_output_tokens - max(0, used))
 
         if turn_overrun:
             return BudgetCap.TURNS
@@ -153,17 +149,10 @@ class JobBudgetTracker:
         observation: BudgetObservation,
         *,
         exhaust_turns: bool = False,
-        preserve_assessment_reserve: bool = False,
-        preserved_followups: int = 1,
     ) -> None:
-        self.record(
-            observation,
-            preserve_assessment_reserve=preserve_assessment_reserve,
-            preserved_followups=preserved_followups,
-        )
+        self.record(observation)
         if exhaust_turns:
-            floor = preserved_followups if preserve_assessment_reserve else 0
-            self.remaining_turns = min(self.remaining_turns, floor)
+            self.remaining_turns = min(self.remaining_turns, self._reserved_turns)
 
     def candidate_cap_exceeded(self, count: int) -> bool:
         return count > self.policy.max_candidates_per_cycle

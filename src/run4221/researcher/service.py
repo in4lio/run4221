@@ -336,16 +336,33 @@ class ResearcherService:
             assessment = await self.agent.assess(
                 AssessmentRequest(
                     mode="refresh",
+                    reserve_continuation=(
+                        len(captures) == 1 and self.budget.max_static_pages_per_job > 1
+                    ),
                     context=context,
                     evidence=tuple(item.as_agent_evidence() for item in captures),
                 )
             )
             await asyncio.to_thread(self._record_assessment, run_id, source.url, assessment)
-            if assessment.state is not AgentRunState.SUCCEEDED:
-                return await self._finish_agent_outcome(run_id, source.url, assessment)
             evidence_gap = assessment.gap
             needs_targeted_search = False
-            if assessment.decision is not None:
+            if assessment.state is not AgentRunState.SUCCEEDED:
+                # A clipped initial report supplies no facts. Use its reserved search
+                # and require a new, qualified capture before the final assessment.
+                limit = assessment.metadata.output_token_limit
+                if not (
+                    len(captures) == 1
+                    and assessment.state is AgentRunState.INCONCLUSIVE
+                    and assessment.metadata.failure_reason == "provider_output_truncated"
+                    and limit is not None and limit < self.budget.max_output_tokens_per_job
+                ):
+                    return await self._finish_agent_outcome(run_id, source.url, assessment)
+                evidence_gap = EvidenceGap(
+                    purpose=EvidenceRequestPurpose.EVENT_EDITION,
+                    description="Find the official race edition and its standard entry conditions.",
+                )
+                needs_targeted_search = True
+            elif assessment.decision is not None:
                 try:
                     decision = ResearchDecision.model_validate(
                         assessment.decision.model_dump(mode="python")
@@ -1701,10 +1718,12 @@ def _refresh_candidate_urls(
     for candidate in candidates:
         if not _same_source_domain(candidate.source_url, approved_source_url):
             continue
+        # A scout date selects an edition for capture. Only captured evidence can
+        # establish or correct the day within that edition.
         if (
             event.event_date is not None
             and candidate.event_date is not None
-            and candidate.event_date != event.event_date
+            and candidate.event_date[:4] != event.event_date[:4]
         ):
             continue
         if conflicts_with_event_identity(
