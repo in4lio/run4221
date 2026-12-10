@@ -40,6 +40,7 @@ from run4221.researcher.artifacts import ResearchArtifactStore
 from run4221.researcher.schemas import (
     ArtifactReference,
     EventProfileDraft,
+    EventUpdateField,
     EvidenceGap,
     ResearchBudget,
     ResearchCandidate,
@@ -341,6 +342,72 @@ def test_ae1_refresh_creates_proposal_without_mutating_event(
     )
     # KTD9: the producing run stamps its own wall cap into prepared.json.
     assert prepared_payload["content"]["producer_deadline_seconds"] == 10.0
+
+
+@pytest.mark.parametrize("followup", [
+    "verified", "shared_capture", "disputed_close", "unverified_status", "capped", "no_budget",
+    "known_status",
+])
+def test_refresh_keeps_lottery_dates_while_looking_for_standard_entry_status(tmp_path, followup):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(
+        event_payload(), registration_status="closed" if followup == "known_status" else "unknown",
+    ))
+    dates = {"registration_open_at": "2026-10-01", "registration_close_at": "2026-11-12"}
+    window = "Lottery applications ran from October 1 to November 12, 2026."
+    status = "The standard entry lottery for Baden Marathon 2027 is closed."
+    registration = "https://baden.example/marathon/registration-status"
+
+    def first(request):
+        return AssessmentRunResult(
+            state=AgentRunState.SUCCEEDED, metadata=metadata(),
+            decision=supported_update(request, proposed_fields=dates,
+                                      quotes=dict.fromkeys(dates, window)),
+            withheld_fields=frozenset({EventUpdateField.REGISTRATION_STATUS}),
+            withheld_values={EventUpdateField.REGISTRATION_STATUS: "closed"},
+            gap=EvidenceGap(purpose="event_date", description="Race day is missing here."),
+        )
+
+    def second(request):
+        assert request.focus == "registration_status" and len(request.evidence) == 2
+        if followup == "capped":
+            return AssessmentRunResult(state=AgentRunState.CAPPED, metadata=metadata())
+        fields = {"registration_status": "open" if followup == "unverified_status" else "closed"}
+        if followup == "disputed_close":
+            fields["registration_close_at"] = "2026-11-15"
+        return supported_update(
+            request, proposed_fields=fields,
+            evidence_indexes=(0 if followup == "shared_capture" else 1,),
+            quotes={"registration_status": status, "registration_close_at": "November 15, 2026"},
+        )
+
+    agent = FakeAgent(assessments=[first, second], candidates=[ResearchCandidate(
+        source_url=registration, title="Baden Marathon 2027", event_date="2027-09-19",
+        snippet="Organizer's standard entry notice.",
+    )])
+
+    async def fetch(url):
+        text = f"{window} {status}" if url == source.url else f"{status} November 15, 2026"
+        return snapshot(url, title="Baden Marathon 2027", primary_text=text)
+
+    result = asyncio.run(service(
+        tmp_path, url=db, agent=agent, fetch=fetch,
+        budget=ResearchBudget(max_static_pages_per_job=1 if followup == "no_budget" else 4),
+    ).refresh(source))
+    assert result.status.outcome == "proposal_created"
+    [proposal] = list_proposed_event_updates(database_url=db)
+    expected = dates.copy()
+    if followup in {"verified", "shared_capture", "disputed_close"}:
+        expected["registration_status"] = "closed"
+    if followup == "disputed_close":
+        del expected["registration_close_at"]
+    assert proposal.proposed_fields == expected
+    if followup in {"known_status", "no_budget"}:
+        assert agent.call_order == ["assess"]
+    else:
+        assert agent.call_order == ["assess", "scout", "assess"]
+        assert "registration_status" in agent.scout_calls[0].query
+    assert find_event(source.event.id, db) == source.event
 
 
 def test_refresh_discards_unchanged_echoed_fields_and_their_support(tmp_path: Path) -> None:
@@ -660,6 +727,7 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
             first,
             fake_result({"candidates": [candidate]}, web_search_calls=1),
             fake_result(update),
+            fake_result({"candidates": []}, web_search_calls=1),
         )
         worker = ResearcherService(
             database_url=url,
@@ -675,7 +743,9 @@ def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported
         )
         result = asyncio.run(worker.refresh(source))
         limits = [call["starting_agent"].model_settings.max_tokens for call in runner.calls]
-        assert limits == ([616, 1208, 1952] if first_outcome == "complete" else [616, 616, 1360])
+        assert limits == (
+            [616, 1208, 1952, 1160] if first_outcome == "complete" else [616, 616, 1360, 568]
+        )
         return result
 
     result = replay()
@@ -3095,7 +3165,8 @@ def test_edition_check_compares_registration_to_local_race_day(tmp_path, field, 
         return snapshot(address, primary_text=quote)
 
     result = asyncio.run(service(tmp_path, url=url, agent=agent, fetch=fetch).refresh(source))
-    assert bool(agent.scout_calls) is search
+    [scout] = agent.scout_calls
+    assert ("event_edition" if search else "registration_status") in scout.query
     assert result.status.outcome == ("inconclusive" if search else "proposal_created")
     assert [row.proposed_fields for row in list_proposed_event_updates(database_url=url)] == (
         [] if search else [{field: value}]

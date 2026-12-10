@@ -218,6 +218,12 @@ class ProfileJobResult:
     located: bool = False
 
 
+class _RefreshLookupStopped(Exception):
+    def __init__(self, state: RunState, detail: str) -> None:
+        super().__init__(detail)
+        self.state = state
+
+
 class ResearcherService:
     """Deterministic bridge from captured evidence to proposal-only queues."""
 
@@ -259,12 +265,14 @@ class ResearcherService:
         )
         self._announce_run(run_id)
         try:
-            async with asyncio.timeout(self.budget.max_wall_time_seconds_per_job):
+            deadline = asyncio.get_running_loop().time() + self.budget.max_wall_time_seconds_per_job
+            async with asyncio.timeout_at(deadline):
                 return await self._refresh_started(
                     run_id,
                     source,
                     frozen_event,
                     frozen_fields,
+                    deadline,
                 )
         except TimeoutError:
             return await self._finish_without_queue(
@@ -292,6 +300,7 @@ class ResearcherService:
         source: ResearchSourceRecord,
         frozen_event: TrackedEvent,
         frozen_fields: dict[str, object],
+        deadline: float,
     ) -> ResearchJobResult:
         try:
             captured = await self._capture(run_id, source.url)
@@ -331,6 +340,136 @@ class ResearcherService:
         # An empty set requires clean evidence after a wrong-edition claim. None means
         # a legacy assessment omitted the value, so a later report cannot confirm it.
         pending_changes: dict[EventUpdateField, set[str | None] | None] = {}
+
+        async def extend_evidence(
+            evidence_gap: EvidenceGap, *, needs_targeted_search: bool,
+        ) -> None:
+            nonlocal successful_captures, completed_web_searches
+            normalized_gap = " ".join(evidence_gap.description.casefold().split())
+            purpose = evidence_gap.purpose
+            if len(completed_purposes) >= MAX_REFRESH_CONTINUATIONS:
+                raise _RefreshLookupStopped(
+                    RunState.CAPPED,
+                    "Refresh continuation budget was exhausted.",
+                )
+            if normalized_gap in seen_gaps or purpose in completed_purposes:
+                raise _RefreshLookupStopped(
+                    RunState.SKIPPED,
+                    "Assessment repeated a previous evidence gap or purpose.",
+                )
+            capture_limit = min(
+                MAX_REFRESH_CAPTURES,
+                self.budget.max_static_pages_per_job,
+            )
+            if successful_captures >= capture_limit:
+                raise _RefreshLookupStopped(
+                    RunState.CAPPED,
+                    "Refresh page-capture budget was exhausted.",
+                )
+
+            seen_gaps.add(normalized_gap)
+            linked_candidate_urls = _refresh_link_candidate_urls(
+                tuple(captures),
+                request=evidence_gap,
+                event=frozen_event,
+                approved_source_url=source.url,
+                captured_final_urls=frozenset(captured_final_urls),
+            )
+            candidate_urls = linked_candidate_urls
+            search_limit = min(MAX_REFRESH_WEB_SEARCHES, self.budget.max_web_searches_per_job)
+            if not candidate_urls or (
+                needs_targeted_search and completed_web_searches < search_limit
+            ):
+                if completed_web_searches >= search_limit:
+                    raise _RefreshLookupStopped(
+                        RunState.CAPPED,
+                        "Refresh web-search budget was exhausted.",
+                    )
+                scout = await self.agent.scout(
+                    ScoutRequest(
+                        mode="refresh",
+                        query=_targeted_refresh_query(
+                            frozen_event,
+                            source.url,
+                            evidence_gap,
+                        ),
+                        approved_source_url=source.url,
+                        context=context,
+                    )
+                )
+                await asyncio.to_thread(self._record_scout, run_id, source.url, scout)
+                if scout.state is not AgentRunState.SUCCEEDED:
+                    raise _RefreshLookupStopped(
+                        _AGENT_TERMINAL_STATES[scout.state],
+                        scout.detail or scout.error_code or "Agent returned no usable decision.",
+                    )
+                if scout.metadata.web_search_calls > 1:
+                    raise _RefreshLookupStopped(
+                        RunState.CAPPED,
+                        "Refresh scout exceeded its one-search provider cap.",
+                    )
+                completed_web_searches += scout.metadata.web_search_calls
+                candidate_urls = _refresh_candidate_urls(
+                    scout.candidates,
+                    event=frozen_event,
+                    approved_source_url=source.url,
+                ) or linked_candidate_urls
+            if not candidate_urls:
+                raise _RefreshLookupStopped(
+                    RunState.SKIPPED,
+                    "No same-domain qualified search or captured-link candidate URL was found.",
+                )
+
+            qualified: CapturedPage | None = None
+            rejected_candidates: list[str] = []
+            for candidate_url in candidate_urls:
+                if successful_captures >= capture_limit:
+                    raise _RefreshLookupStopped(
+                        RunState.CAPPED,
+                        "Refresh page-capture budget was exhausted.",
+                    )
+                try:
+                    followup = await self._capture(
+                        run_id,
+                        candidate_url,
+                        allowed_origin=source.url,
+                    )
+                except PageFetchError as error:
+                    rejected_candidates.append(
+                        f"capture failed ({type(error).__name__})"
+                    )
+                    continue
+                successful_captures += 1
+                if reason := blocked_page_reason(followup.snapshot):
+                    rejected_candidates.append(f"page unusable ({reason})")
+                    continue
+                if not _same_source_domain(followup.snapshot.final_url, source.url):
+                    rejected_candidates.append("cross-domain redirect")
+                    continue
+                normalized_final_url = normalize_url(followup.snapshot.final_url)
+                if normalized_final_url in captured_final_urls:
+                    rejected_candidates.append("duplicate final URL")
+                    continue
+                if _conflicts_with_tracked_event(followup.snapshot, frozen_event):
+                    rejected_candidates.append("wrong event or distance/category")
+                    continue
+                if not _matches_tracked_event_identity(followup.snapshot, frozen_event):
+                    rejected_candidates.append("wrong event identity or edition")
+                    continue
+                qualified = followup
+                break
+            if qualified is None:
+                raise _RefreshLookupStopped(
+                    RunState.SKIPPED,
+                    (
+                        "Targeted search produced no new qualified captured evidence: "
+                        + "; ".join(rejected_candidates)[:700]
+                    ),
+                )
+
+            captures.append(qualified)
+            captured_final_urls.add(normalize_url(qualified.snapshot.final_url))
+            completed_purposes.add(purpose)
 
         while True:
             assessment = await self.agent.assess(
@@ -479,152 +618,51 @@ class ResearcherService:
                     RunOutcome.INCONCLUSIVE,
                     "Assessment returned neither verified facts nor a specific evidence gap.",
                 )
-            normalized_gap = " ".join(evidence_gap.description.casefold().split())
-            purpose = evidence_gap.purpose
-            if len(completed_purposes) >= MAX_REFRESH_CONTINUATIONS:
+            try:
+                await extend_evidence(evidence_gap, needs_targeted_search=needs_targeted_search)
+            except _RefreshLookupStopped as stop:
                 return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.CAPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "Refresh continuation budget was exhausted.",
-                )
-            if normalized_gap in seen_gaps or purpose in completed_purposes:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "Assessment repeated an previous evidence gap or purpose.",
-                )
-            capture_limit = min(
-                MAX_REFRESH_CAPTURES,
-                self.budget.max_static_pages_per_job,
-            )
-            if successful_captures >= capture_limit:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.CAPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "Refresh page-capture budget was exhausted.",
-            )
-
-            seen_gaps.add(normalized_gap)
-            linked_candidate_urls = _refresh_link_candidate_urls(
-                tuple(captures),
-                request=evidence_gap,
-                event=frozen_event,
-                approved_source_url=source.url,
-                captured_final_urls=frozenset(captured_final_urls),
-            )
-            candidate_urls = linked_candidate_urls
-            search_limit = min(MAX_REFRESH_WEB_SEARCHES, self.budget.max_web_searches_per_job)
-            if not candidate_urls or (
-                needs_targeted_search and completed_web_searches < search_limit
-            ):
-                if completed_web_searches >= search_limit:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
-                        RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
-                        "Refresh web-search budget was exhausted.",
-                    )
-                scout = await self.agent.scout(
-                    ScoutRequest(
-                        mode="refresh",
-                        query=_targeted_refresh_query(
-                            frozen_event,
-                            source.url,
-                            evidence_gap,
-                        ),
-                        approved_source_url=source.url,
-                        context=context,
-                    )
-                )
-                await asyncio.to_thread(self._record_scout, run_id, source.url, scout)
-                if scout.state is not AgentRunState.SUCCEEDED:
-                    return await self._finish_agent_outcome(run_id, source.url, scout)
-                if scout.metadata.web_search_calls > 1:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
-                        RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
-                        "Refresh scout exceeded its one-search provider cap.",
-                    )
-                completed_web_searches += scout.metadata.web_search_calls
-                candidate_urls = _refresh_candidate_urls(
-                    scout.candidates,
-                    event=frozen_event,
-                    approved_source_url=source.url,
-                ) or linked_candidate_urls
-            if not candidate_urls:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "No same-domain qualified search or captured-link candidate URL was found.",
+                    run_id, source.url, stop.state, RunOutcome.INCONCLUSIVE, str(stop),
                 )
 
-            qualified: CapturedPage | None = None
-            rejected_candidates: list[str] = []
-            for candidate_url in candidate_urls:
-                if successful_captures >= capture_limit:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
-                        RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
-                        "Refresh page-capture budget was exhausted.",
+        # An independently verified window can still go to moderation if the optional
+        # status lookup exhausts its budget. Reserve time for the single queue admission.
+        observed = decision.proposed_fields
+        if (
+            frozen_event.registration_status == "unknown"
+            and observed is not None
+            and (observed.registration_open_at or observed.registration_close_at)
+            and observed.registration_status in {None, "unknown"}
+            and EvidenceRequestPurpose.REGISTRATION_STATUS not in completed_purposes
+        ):
+            status_gap = EvidenceGap(
+                purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
+                description="Find the current status of standard public entry for this edition.",
+            )
+            try:
+                async with asyncio.timeout_at(deadline - 1):
+                    await extend_evidence(status_gap, needs_targeted_search=True)
+                    status_request = AssessmentRequest(
+                        mode="refresh", context=context, focus="registration_status",
+                        evidence=tuple(page.as_agent_evidence() for page in captures),
                     )
-                try:
-                    followup = await self._capture(
-                        run_id,
-                        candidate_url,
-                        allowed_origin=source.url,
+                    status_result = await self.agent.assess(status_request)
+                    await asyncio.to_thread(
+                        self._record_assessment, run_id, source.url, status_result,
                     )
-                except PageFetchError as error:
-                    rejected_candidates.append(
-                        f"capture failed ({type(error).__name__})"
-                    )
-                    continue
-                successful_captures += 1
-                if reason := blocked_page_reason(followup.snapshot):
-                    rejected_candidates.append(f"page unusable ({reason})")
-                    continue
-                if not _same_source_domain(followup.snapshot.final_url, source.url):
-                    rejected_candidates.append("cross-domain redirect")
-                    continue
-                normalized_final_url = normalize_url(followup.snapshot.final_url)
-                if normalized_final_url in captured_final_urls:
-                    rejected_candidates.append("duplicate final URL")
-                    continue
-                if _conflicts_with_tracked_event(followup.snapshot, frozen_event):
-                    rejected_candidates.append("wrong event or distance/category")
-                    continue
-                if not _matches_tracked_event_identity(followup.snapshot, frozen_event):
-                    rejected_candidates.append("wrong event identity or edition")
-                    continue
-                qualified = followup
-                break
-            if qualified is None:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    (
-                        "Targeted search produced no new qualified captured evidence: "
-                        + "; ".join(rejected_candidates)[:700]
-                    ),
-                )
-
-            captures.append(qualified)
-            captured_final_urls.add(normalize_url(qualified.snapshot.final_url))
-            completed_purposes.add(purpose)
+                    fresh = status_result.decision
+                    if (
+                        status_result.state is AgentRunState.SUCCEEDED and fresh is not None
+                        and self._valid_cited_references(fresh, captures=tuple(captures))
+                    ):
+                        decision = _merge_status_evidence(
+                            decision, status_result, frozen_event, pending_changes, suspect_sources,
+                            _qualified_capture_references(
+                                tuple(captures), frozen_event, anchor_url=source.url,
+                            ),
+                        )
+            except (_RefreshLookupStopped, TimeoutError):
+                pass
 
         if decision.action in {DecisionAction.NO_CHANGE, DecisionAction.INCONCLUSIVE}:
             if decision.action is DecisionAction.NO_CHANGE and (
@@ -1661,6 +1699,84 @@ def _retain_refresh_support(
         "proposed_fields": _normalized_proposed_changes(fields) if support else None,
         "field_support": tuple(support),
         "evidence": list(dict.fromkeys(ref for item in support for ref in item.evidence)),
+    })
+
+
+def _merge_status_evidence(
+    window: ResearchDecision,
+    assessment: AssessmentRunResult,
+    event: TrackedEvent,
+    pending: dict[EventUpdateField, set[str | None] | None],
+    suspect_sources: set[ArtifactReference],
+    qualified: frozenset[ArtifactReference],
+) -> ResearchDecision:
+    """Keep earlier facts and their citations unless reassessment disputes them."""
+    latest = assessment.decision
+    if latest is None:
+        return window
+    invalid, date_only = _edition_limits(latest, event)
+    invalid.update(suspect_sources | assessment.suspect_sources)
+    invalid.update(ref for ref in latest.evidence if ref not in qualified)
+    invalid.update(
+        item.evidence for item in latest.applicability
+        if AssessmentVerdict.REJECTED in (
+            item.event_identity, item.event_edition, item.distance_category,
+        )
+    )
+    window = _retain_refresh_support(window, invalid, {}, qualified, date_only=False)
+    latest = _retain_refresh_support(latest, invalid, pending, qualified, date_only=date_only)
+    conflicts = tuple(
+        conflict for conflict in (*window.conflicts, *latest.conflicts)
+        if set(conflict.evidence).issubset(qualified - invalid)
+    )
+    disputed = {conflict.field for conflict in conflicts}
+    fields = {}
+    if window.proposed_fields:
+        fields = window.proposed_fields.model_dump(include=window.proposed_fields.changed_fields)
+    if latest.proposed_fields:
+        for item in latest.field_support:
+            if item.field in fields and fields[item.field] != getattr(
+                latest.proposed_fields, item.field.value
+            ):
+                disputed.add(item.field)
+    if EventUpdateField.REGISTRATION_OPEN_AT in disputed:
+        disputed.add(EventUpdateField.REGISTRATION_OPEN_PRECISION)
+
+    status = EventUpdateField.REGISTRATION_STATUS
+    support = [item for item in window.field_support if item.field not in disputed | {status}]
+    if (
+        status not in disputed and latest.proposed_fields
+        and latest.proposed_fields.registration_status not in {None, "unknown"}
+    ):
+        support.extend(item for item in latest.field_support if item.field == status)
+        fields[status] = latest.proposed_fields.registration_status
+    if not support or None in disputed:
+        return ResearchDecision(
+            action=DecisionAction.INCONCLUSIVE, summary="No verified registration change remains.",
+        )
+    if support == list(window.field_support) and not conflicts:
+        return window
+
+    # Field supports already passed the per-assessment applicability gate. Combine
+    # their field lists when both rounds cite the same immutable page.
+    applicable = {}
+    for item in (*window.applicability, *latest.applicability):
+        applicable.setdefault(item.evidence, item)
+        cited = tuple(fact.field for fact in support if item.evidence in fact.evidence)
+        if cited and all(verdict is AssessmentVerdict.CONFIRMED for verdict in (
+            item.event_identity, item.event_edition, item.distance_category,
+        )):
+            applicable[item.evidence] = item.model_copy(update={"applicable_fields": cited})
+    proposed = {item.field: fields[item.field] for item in support}
+    return window.model_copy(update={
+        "action": DecisionAction.PROPOSE_UPDATE,
+        "proposed_fields": _normalized_proposed_changes(proposed),
+        "field_support": tuple(support),
+        "applicability": tuple(applicable.values()),
+        "conflicts": conflicts,
+        "evidence": list(dict.fromkeys(ref for item in support for ref in item.evidence)),
+        "confidence": min(window.confidence, latest.confidence),
+        "summary": "The captured sources support the listed registration changes.",
     })
 
 

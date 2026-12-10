@@ -192,6 +192,7 @@ class AssessmentRequest(ResearchSchema):
         tuple[CapturedSnapshotEvidence, ...],
         Field(min_length=1, max_length=8),
     ]
+    focus: Literal["registration_status"] | None = None
     # Host-only hint for an initial assessment that may need a scout and reassessment.
     reserve_continuation: bool = False
 
@@ -962,6 +963,8 @@ def _assessment_model_input(request: AssessmentRequest) -> str:
             for index, item in enumerate(request.evidence, start=1)
         ],
     }
+    if request.focus:
+        payload["focus"] = request.focus
     serialized_request = json.dumps(payload, ensure_ascii=False, indent=2)
     return (
         "CAPTURED ASSESSMENT REQUEST "
