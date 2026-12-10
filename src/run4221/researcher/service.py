@@ -328,7 +328,9 @@ class ResearcherService:
         successful_captures = 1
         completed_web_searches = 0
         suspect_sources: set[ArtifactReference] = set()
-        withheld_evidence: dict[EventUpdateField, set[ArtifactReference]] = {}
+        # An empty set requires clean evidence after a wrong-edition claim. None means
+        # a legacy assessment omitted the value, so a later report cannot confirm it.
+        pending_changes: dict[EventUpdateField, set[str | None] | None] = {}
 
         while True:
             assessment = await self.agent.assess(
@@ -370,24 +372,43 @@ class ResearcherService:
                     )
                 suspect_sources.update(invalid_sources)
                 needs_edition_evidence = bool(invalid_sources or suspect_sources & claimed_sources)
-                reported = {item.field for item in decision.field_support}
+                reported = {
+                    item.field: getattr(decision.proposed_fields, item.field.value)
+                    for item in decision.field_support
+                }
+                qualified = _qualified_capture_references(
+                    tuple(captures), frozen_event, anchor_url=source.url
+                )
                 decision = _retain_refresh_support(
-                    decision, suspect_sources, withheld_evidence, date_only=date_only
+                    decision, suspect_sources, pending_changes, qualified, date_only=date_only
                 )
                 retained = {item.field for item in decision.field_support}
                 for field in retained:
-                    withheld_evidence.pop(field, None)
-                for field in assessment.withheld_fields | (reported - retained):
+                    pending_changes.pop(field, None)
+                for field in assessment.withheld_fields | (reported.keys() - retained):
+                    if field in assessment.withheld_values:
+                        value = assessment.withheld_values[field]
+                        if value == frozen_fields[field]:
+                            continue
+                    elif field in reported:
+                        value = reported[field]
+                        if value == frozen_fields[field] and field not in pending_changes:
+                            continue
+                    else:
+                        pending_changes[field] = None
+                        continue
                     cited = {
                         item.evidence for item in decision.applicability
                         if field in item.applicable_fields
-                    }
-                    withheld_evidence.setdefault(field, set()).update(
-                        cited or {capture.reference for capture in captures}
-                    )
+                    } or {capture.reference for capture in captures}
+                    values = pending_changes.setdefault(field, set())
+                    # A different edition cannot supply a competing value for this race.
+                    # Still require fresh, qualified support before confirming this field.
+                    if values is not None and (cited - suspect_sources) & qualified:
+                        values.add(value)
                 independent_changes = _changed_supported_fields(decision, frozen_fields)
                 needs_targeted_search = needs_edition_evidence and not (
-                    independent_changes or (retained and not withheld_evidence)
+                    independent_changes or (retained and not pending_changes)
                 )
                 if needs_targeted_search:
                     if frozen_event.event_date:
@@ -588,7 +609,7 @@ class ResearcherService:
 
         if decision.action in {DecisionAction.NO_CHANGE, DecisionAction.INCONCLUSIVE}:
             if decision.action is DecisionAction.NO_CHANGE and (
-                withheld_evidence or not await asyncio.to_thread(
+                pending_changes or not await asyncio.to_thread(
                     self._valid_refresh_no_change,
                     decision,
                     captures=tuple(captures),
@@ -667,12 +688,9 @@ class ResearcherService:
                 }
             )
         if not changed_fields:
-            qualified = _qualified_capture_references(
-                tuple(captures), frozen_event, anchor_url=source.url
-            )
             observed = decision.proposed_fields
             confirmed = (
-                not withheld_evidence
+                not pending_changes
                 and not decision.conflicts
                 and observed is not None
                 and any(
@@ -1194,6 +1212,7 @@ class ResearcherService:
                 ),
                 "gap": result.gap.model_dump(mode="json") if result.gap is not None else None,
                 "withheld_fields": sorted(field.value for field in result.withheld_fields),
+                "withheld_values": dict(sorted(result.withheld_values.items())),
                 "suspect_sources": [
                     ref.model_dump(mode="json")
                     for ref in sorted(
@@ -1586,22 +1605,26 @@ def _edition_limits(
 def _retain_refresh_support(
     decision: ResearchDecision,
     suspect_sources: set[ArtifactReference],
-    withheld_evidence: dict[EventUpdateField, set[ArtifactReference]],
+    pending_changes: dict[EventUpdateField, set[str | None] | None],
+    qualified: frozenset[ArtifactReference],
     *,
     date_only: bool,
 ) -> ResearchDecision:
     """Keep only independently supported fields and their actual citations."""
     observed = decision.proposed_fields
-    if observed is None or not (suspect_sources or withheld_evidence or date_only):
+    if observed is None or not (suspect_sources or pending_changes or date_only):
         return decision
     support = []
     for item in decision.field_support:
         if date_only and item.field is not EventUpdateField.EVENT_DATE:
             continue
-        refs = tuple(
-            ref for ref in item.evidence
-            if ref not in suspect_sources and ref not in withheld_evidence.get(item.field, ())
-        )
+        refs = tuple(ref for ref in item.evidence if ref not in suspect_sources)
+        if item.field in pending_changes:
+            value = getattr(observed, item.field.value)
+            previous = pending_changes[item.field]
+            if previous is None or previous - {value}:
+                continue
+            refs = tuple(ref for ref in refs if ref in qualified)
         if refs:
             support.append(item.model_copy(update={"evidence": refs}))
     if tuple(support) == decision.field_support:

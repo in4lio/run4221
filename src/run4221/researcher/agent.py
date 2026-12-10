@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from enum import StrEnum
 from time import monotonic
@@ -24,6 +25,7 @@ from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
 from openai import APIError, LengthFinishReasonError
 from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
+from run4221.ingestion.event_identity import REGISTRATION_LINK_TERMS, is_likely_article_url
 from run4221.researcher.budget import (
     BudgetCap,
     BudgetExhausted,
@@ -60,6 +62,13 @@ DEFAULT_RESEARCH_MODEL = "gpt-5.6-luna"
 MAX_CONTEXT_FIELDS = 40
 MAX_SNAPSHOT_TEXT_CHARS = 50_000
 MAX_SCOUT_CANDIDATES = 100
+
+_REGISTRATION_NOTICE = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, REGISTRATION_LINK_TERMS))
+    + r"|sign-up|inscriptions?|inscripci(?:ón|ones)|inscriç(?:ão|ões)|"
+    r"inschrijven|inschrijving|tilmelding|registrace)\b|エントリー|参加申込",
+    re.IGNORECASE,
+)
 
 _SCOUT_BOUNDARY_TEMPLATE = """\
 You are the Run4221 event research scout. Use only the registered hosted web-search
@@ -237,9 +246,10 @@ class AssessmentRunResult:
     gap: EvidenceGap | None = None
     error_code: str | None = None
     detail: str | None = None
-    # Host validation only. These values never come from the model's output schema.
+    # Host-only results. A null withheld value represents an explicit request to clear a field.
     withheld_fields: frozenset[EventUpdateField] = frozenset()
     suspect_sources: frozenset[ArtifactReference] = frozenset()
+    withheld_values: dict[EventUpdateField, str | None] = dataclass_field(default_factory=dict)
 
 
 class AgentRunner(Protocol):
@@ -706,8 +716,11 @@ def _resolve_assessor_decision(
     gap = assessed.gap if isinstance(assessed, RefreshAssessment) else None
     suspect_sources: frozenset[ArtifactReference] = frozenset()
     withheld_fields: frozenset[EventUpdateField] = frozenset()
+    reported_values: dict[EventUpdateField, str | None] = {}
     observed = assessed.observed_fields if isinstance(assessed, RefreshAssessment) else None
     if isinstance(assessed, RefreshAssessment) and observed is not None:
+        values = observed.model_dump(mode="json", include=observed.changed_fields)
+        reported_values = {EventUpdateField(name): value for name, value in values.items()}
         for item in assessed.field_support:
             cited = (_resolve_evidence_key(key, evidence_by_key) for key in item.evidence_keys)
             value = getattr(observed, item.field.value)
@@ -731,6 +744,7 @@ def _resolve_assessor_decision(
                 error_code="evidence_validation_failed",
                 detail=_SAFE_DETAILS["evidence_validation_failed"],
                 withheld_fields=observed.changed_fields,
+                withheld_values=reported_values,
             )
         if suspect_sources:
             safe_support = []
@@ -816,6 +830,7 @@ def _resolve_assessor_decision(
         decision=decision,
         gap=gap,
         withheld_fields=withheld_fields,
+        withheld_values={name: reported_values[name] for name in withheld_fields},
         suspect_sources=suspect_sources,
     )
 
@@ -884,7 +899,12 @@ def _capture_supports(
         # The quote itself can end in the middle of a URL in the primary text.
         if _contains_exact_url(quote, url) and _contains_exact_url(capture.primary_text, url):
             return True
-        return value is not None and value == capture.final_url
+        return (
+            value is not None
+            and value == capture.final_url
+            and not is_likely_article_url(value)
+            and _REGISTRATION_NOTICE.search(f"{quote}\n{capture.title or ''}") is not None
+        )
     return True
 
 

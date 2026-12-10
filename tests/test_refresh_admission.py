@@ -134,6 +134,7 @@ def test_all_null_observations_can_search_to_resolve_a_conflict(tmp_path):
         ("La carrera se celebró el 6 de diciembre de 2026.", "2026-12-06", True),
         ("The next race takes place on Sunday, 17 September, 2028.", "2028-09-17", True),
         ("The next race takes place on 17 September 2028.", "2028-09-17", False),
+        ("The 2027 Baden Marathon has been postponed to 16 January 2028.", "2028-01-16", True),
     ],
 )
 def test_wrong_edition_cannot_contribute_a_status(tmp_path, text, reported_date, cite_date):
@@ -147,6 +148,7 @@ def test_wrong_edition_cannot_contribute_a_status(tmp_path, text, reported_date,
     (artifact,) = (tmp_path / "runs").glob("*/assessment-*.json")
     audit = json.loads(artifact.read_text())["content"]
     assert audit["withheld_fields"] == [DATE, STATUS]
+    assert audit["withheld_values"] == {DATE: reported_date, STATUS: "open"}
     (suspect,) = audit["suspect_sources"]
     store = ResearchArtifactStore(tmp_path / "runs")
     captured = store.read_artifact(ArtifactReference.model_validate(suspect))
@@ -173,7 +175,18 @@ def test_unverified_change_is_not_confirmed_as_no_change(tmp_path, with_followup
     assert outcome == "inconclusive" and updates == []
 
 
-def test_followup_can_confirm_a_previously_withheld_field(tmp_path):
+@pytest.mark.parametrize(
+    ("followup_status", "quote", "key", "expected"),
+    [
+        ("open", OPEN, "E2", "inconclusive"),
+        ("closed", "Standard entry is closed.", "E2", "inconclusive"),
+        ("sold_out", SOLD, "E2", "proposal_created"),
+        ("sold_out", SOLD, "E1", "proposal_created"),
+    ],
+)
+def test_followup_must_confirm_the_previously_withheld_value(
+    tmp_path, followup_status, quote, key, expected,
+):
     first = report(
         {DATE: "2027-09-19", STATUS: "sold_out"}, {DATE: RACE, STATUS: SOLD.replace("–", "-")}
     )
@@ -182,10 +195,73 @@ def test_followup_can_confirm_a_previously_withheld_field(tmp_path):
         tmp_path,
         f"{RACE} {SOLD}",
         first,
-        followup=(OPEN, report({STATUS: "open"}, {STATUS: OPEN}, key="E2")),
+        followup=(quote, report({STATUS: followup_status}, {STATUS: quote}, key=key)),
+        event=replace(event_payload(), registration_status="open"),
+    )
+    assert outcome == expected
+    assert updates == ([{STATUS: "sold_out"}] if expected == "proposal_created" else [])
+
+
+def test_conflicting_followup_still_allows_a_separately_verified_change(tmp_path):
+    first = report(
+        {DATE: "2027-09-19", STATUS: "sold_out"}, {DATE: RACE, STATUS: SOLD.replace("–", "-")}
+    )
+    first["gap"] = {"purpose": "registration_status", "description": "Verify entries."}
+    closing = "Registration closes on 10 September 2027."
+    next_report = report(
+        {STATUS: "closed", "registration_close_at": "2027-09-10"},
+        {STATUS: "Standard entry is closed.", "registration_close_at": closing}, key="E2",
+    )
+    outcome, updates, _ = refresh(
+        tmp_path, f"{RACE} {SOLD}", first,
+        followup=(f"Standard entry is closed. {closing}", next_report),
+        event=replace(event_payload(), registration_status="open"),
+    )
+    assert outcome == "proposal_created" and updates == [{"registration_close_at": "2027-09-10"}]
+
+
+@pytest.mark.parametrize(
+    ("verify_status", "expected"), [(True, "no_change"), (False, "inconclusive")]
+)
+def test_withheld_echo_of_stored_date_requires_other_verified_evidence(
+    tmp_path, verify_status, expected,
+):
+    quotes = {DATE: "The race is on September 19."}
+    fields = {DATE: "2027-09-19"}
+    if verify_status:
+        quotes[STATUS] = OPEN
+        fields[STATUS] = "open"
+    outcome, updates, _ = refresh(
+        tmp_path, f"{RACE} {OPEN}", report(fields, quotes),
+        event=replace(event_payload(), registration_status="open"),
+    )
+    assert outcome == expected and updates == []
+
+
+def test_race_date_and_open_registration_in_one_sentence_confirm_no_change(tmp_path):
+    quote = "Registration for the Baden Marathon on 19 September 2027 is open."
+    outcome, updates, _ = refresh(
+        tmp_path, quote, report({DATE: "2027-09-19", STATUS: "open"}, {DATE: quote, STATUS: quote}),
         event=replace(event_payload(), registration_status="open"),
     )
     assert outcome == "no_change" and updates == []
+
+
+def test_postponement_and_unchanged_entries_can_share_a_sentence(tmp_path):
+    quote = "The marathon is postponed to 26 September 2027 and all entries remain valid."
+    outcome, updates, _ = refresh(tmp_path, quote, report({DATE: "2027-09-26"}, {DATE: quote}))
+    assert outcome == "proposal_created" and updates == [{DATE: "2027-09-26"}]
+
+
+@pytest.mark.parametrize(("quote", "race_day"), [
+    ("Die Verlosung läuft vom 1. Oktober bis zum 15. November 2027.", "2027-11-15"),
+    ("Deadline: 12 November 2027.", "2027-11-12"),
+    ("Sign-up closes on 12 November 2027.", "2027-11-12"),
+])
+def test_registration_deadline_cannot_schedule_the_race(tmp_path, quote, race_day):
+    outcome, updates, queries = refresh(tmp_path, quote, report({DATE: race_day}, {DATE: quote}))
+    assert outcome == "inconclusive" and updates == []
+    assert len(queries) == 1 and "event_edition" in queries[0]
 
 
 def test_a_fully_verified_unchanged_report_remains_no_change(tmp_path):

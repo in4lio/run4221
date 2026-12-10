@@ -16,6 +16,7 @@ def source_domain(url: str) -> str:
 
 
 def tracked_race_day(stored: str | None, correction: str | None) -> str | None:
+    """Keep refresh on the tracked edition. A move across years needs a moderator."""
     if correction and (not stored or correction[:4] == stored[:4]):
         return correction
     return stored

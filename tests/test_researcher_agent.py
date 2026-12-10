@@ -1825,7 +1825,47 @@ def test_refresh_withheld_changed_field_is_available_to_the_worker():
     result = assess_decision(report)
     assert result.decision.proposed_fields.changed_fields == {"registration_status"}
     assert result.withheld_fields == {"event_date"}
+    assert result.withheld_values == {"event_date": "2027-05-12"}
     assert not result.suspect_sources
+
+
+def test_withheld_clear_and_status_reach_the_worker_with_their_original_values():
+    report = valid_update_decision()
+    report["observed_fields"] = {"registration_status": "sold_out", "clear_fields": ["event_date"]}
+    report["field_support"][0]["quote"] = "Entries are sold out."
+    result = assess_decision(report)
+    assert result.metadata.failure_reason == "unverified_field_quote"
+    assert result.withheld_values == {"registration_status": "sold_out", "event_date": None}
+    assert type(result.withheld_values["registration_status"]) is str
+
+
+@pytest.mark.parametrize(
+    ("path", "title", "quote", "accepted"),
+    [
+        ("/news/race-report", "Club newsletter", "a.", False),
+        ("/news/race-report", "Club newsletter", "Registration is open.", False),
+        ("/cup", "Cup leaderboard", "Pace setter in the lead.", False),
+        ("/cup", "Early registration", "Continue to the next step.", True),
+        ("/cup", "City marathon", "Die Anmeldung ist geöffnet.", True),
+    ],
+)
+def test_registration_page_url_requires_a_registration_notice_or_page_title(
+    path, title, quote, accepted
+):
+    base = assessment_request().evidence[0]
+    url = f"https://example.com{path}"
+    page = base.model_copy(update={"final_url": url, "primary_text": quote, "title": title})
+    report = {
+        **empty_report(), "observed_fields": {"registration_url": url},
+        "applicability": [update_applicability(applicable_fields=["registration_url"])],
+        "field_support": [{"field": "registration_url", "evidence_keys": ["E1"], "quote": quote}],
+    }
+    result = assess_decision(report, evidence=(page,))
+    if accepted:
+        assert result.decision.proposed_fields.registration_url == url
+    else:
+        assert result.decision is None
+        assert result.metadata.failure_reason == "unverified_field_quote"
 
 
 @pytest.mark.parametrize("with_citations", [True, False])
