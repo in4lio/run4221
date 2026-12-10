@@ -129,12 +129,14 @@ def select_registration_url_for_distances(
     return fallback
 
 
-def is_likely_article_url(value: str, event_date: str | None = None) -> bool:
+def is_likely_article_url(
+    value: str, event_date: str | None = None, *, prefer_registration: bool = True
+) -> bool:
     parsed = urlparse(value)
     path = parsed.path.casefold()
     searchable = f"{path} {parsed.query}".casefold()
     has_registration_term = any(term in searchable for term in REGISTRATION_LINK_TERMS)
-    if has_registration_term:
+    if prefer_registration and has_registration_term:
         return False
 
     if any(term in path for term in ARTICLE_PATH_TERMS):

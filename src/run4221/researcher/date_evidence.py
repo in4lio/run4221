@@ -40,18 +40,26 @@ _ENTRY_ACTION = re.compile(
     re.IGNORECASE,
 )
 _RACE_SCHEDULE = re.compile(
-    r"\b(?:marathon|race|event|maratón|maratona|lauf|carrera|course|wedstrijd|løbet)\s+"
-    r"(?:(?:is |was |has been )?(?:postponed|rescheduled|moved|scheduled)|"
+    r"\b(?:[^\W\d_]*(?:marathon|lauf)|race|event|maratón|maratona|carrera|course|wedstrijd|løbet)\s+"
+    r"(?P<predicate>(?:is |was |has been )?(?:postponed|rescheduled|moved|scheduled)|"
     r"takes place|starts|is)?\s*(?:on|to|for|am|el|le|op|den)\s*$",
     re.IGNORECASE,
 )
-_STATEMENT_END = re.compile(r"[!?;。！？\n]|\b(?P<word>\w+)\.(?=\s+[A-ZÀ-Þ]|$)")
+_STATEMENT_END = re.compile(r"[!?;。！？]|\b(?P<word>\w+)\.(?=\s+[A-ZÀ-Þ]|$)")
+_ABBREVIATIONS = {"bzw", "ca", "einschl", "inkl", "lt", "sept", "vgl", "zzgl"}
 _CONJUNCTION = re.compile(r"\s+(?:and|but|und|aber|y|et|og|maar)\s+", re.IGNORECASE)
 _MONTH_WORD = "(?:" + "|".join(word for names in _MONTHS for word in names.split()) + ")"
-_DAY_PART = rf"(?:\d{{1,4}}(?:st|nd|rd|th|er|日)?|{_MONTH_WORD})"
+_DAY = r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th|er)?"
+_NAMED_DAY = rf"(?:{_DAY}\.?\s+(?:(?:of|de|den)\s+)?{_MONTH_WORD}|{_MONTH_WORD}\.?\s+{_DAY})"
+_DATE = (
+    rf"(?:{_NAMED_DAY}(?:\.?,?\s+(?:de\s+)?\d{{4}})?|\d{{4}}-\d{{2}}-\d{{2}}|"
+    rf"{_DAY}[./]{_DAY}[./]\d{{4}}|(?:\d{{4}}年)?\d{{1,2}}月\d{{1,2}}日)"
+)
 _RANGE = r"(?:[-–—〜～]|\b(?:to|through|until|and|bis(?:\s+zum)?|tot|til|au|al|a)\b)"
-_RANGE_BEFORE = re.compile(rf"(?<!\w){_DAY_PART}\.?\s*{_RANGE}\s*$", re.IGNORECASE)
-_RANGE_AFTER = re.compile(rf"^\s*{_RANGE}\s*(?:\d|{_MONTH_WORD}\b)", re.IGNORECASE)
+_RANGE_BEFORE = re.compile(rf"(?<![\dA-Za-z])(?:{_DATE}|{_DAY})\.?\s*{_RANGE}\s*$", re.IGNORECASE)
+_RANGE_AFTER = re.compile(
+    rf"^\s*{_RANGE}\s*(?:{_DATE}(?!\d)|{_DAY}(?=\s*[.!?;)]?\s*$))", re.IGNORECASE
+)
 
 
 def _statements(primary: str) -> Iterator[tuple[int, int]]:
@@ -60,7 +68,7 @@ def _statements(primary: str) -> Iterator[tuple[int, int]]:
         word = boundary["word"]
         if word and (
             (word.isdigit() and len(word) <= 2)
-            or (word.isalpha() and (len(word) <= 4 or word.casefold() == "einschl"))
+            or (len(word) == 1 or word.casefold() in _ABBREVIATIONS)
         ):
             continue  # Ordinal days and abbreviations can precede capitalized month names.
         yield start, boundary.end()
@@ -77,8 +85,11 @@ def _date_governs_race(before: str, after: str) -> bool:
     # alone can share the previous subject ("Registration opens ... and closes ...").
     left = _CONJUNCTION.split(before)[-1]
     race = _RACE_SCHEDULE.search(left)
-    if not race or _ENTRY_ACTION.search(left[: race.start()]):
+    if not race:
         return False
+    subject = left[: race.start()]
+    if _ENTRY_ACTION.search(subject) or (race["predicate"] and _ENTRY.search(subject)):
+        return False  # "The lottery for the marathon is on [date]" schedules the lottery.
     # "The marathon is postponed to [date] and all entries remain valid" dates the race.
     return not _ENTRY.search(_CONJUNCTION.split(after, maxsplit=1)[0])
 

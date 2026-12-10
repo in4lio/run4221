@@ -1844,12 +1844,16 @@ def test_withheld_clear_and_status_reach_the_worker_with_their_original_values()
     [
         ("/news/race-report", "Club newsletter", "a.", False),
         ("/news/race-report", "Club newsletter", "Registration is open.", False),
+        ("/news/registration-update", "City marathon", "Registration is open.", False),
+        ("/bulletin", "Registration news", "a.", False),
+        ("/bulletin", "Registration news", "Registration is open.", False),
         ("/cup", "Cup leaderboard", "Pace setter in the lead.", False),
-        ("/cup", "Early registration", "Continue to the next step.", True),
+        ("/cup", "Early registration", "Continue to the next step.", False),
+        ("/cup", "Early registration", "Register for the marathon here.", True),
         ("/cup", "City marathon", "Die Anmeldung ist geöffnet.", True),
     ],
 )
-def test_registration_page_url_requires_a_registration_notice_or_page_title(
+def test_registration_page_url_requires_a_registration_notice(
     path, title, quote, accepted
 ):
     base = assessment_request().evidence[0]

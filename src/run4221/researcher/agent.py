@@ -69,6 +69,7 @@ _REGISTRATION_NOTICE = re.compile(
     r"inschrijven|inschrijving|tilmelding|registrace)\b|エントリー|参加申込",
     re.IGNORECASE,
 )
+_ARTICLE_TITLE = re.compile(r"\b(?:news|newsletter|blog|press release|race report)\b", re.I)
 
 _SCOUT_BOUNDARY_TEMPLATE = """\
 You are the Run4221 event research scout. Use only the registered hosted web-search
@@ -902,8 +903,9 @@ def _capture_supports(
         return (
             value is not None
             and value == capture.final_url
-            and not is_likely_article_url(value)
-            and _REGISTRATION_NOTICE.search(f"{quote}\n{capture.title or ''}") is not None
+            and _REGISTRATION_NOTICE.search(quote) is not None
+            and not is_likely_article_url(value, prefer_registration=False)
+            and not _ARTICLE_TITLE.search(capture.title or "")
         )
     return True
 
