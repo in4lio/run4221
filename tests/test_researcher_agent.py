@@ -1128,8 +1128,9 @@ def test_unquoted_later_lottery_cannot_confirm_status_on_the_same_capture(indepe
         assert result.decision.field_support == ()
 
 
-def test_refresh_registration_href_must_match_the_cited_link():
-    quote = "Public entries: Register now."
+@pytest.mark.parametrize("label", ["a", "2027", "Register now"])
+def test_link_label_alone_cannot_establish_a_registration_url(label):
+    quote = f"Public entries: {label}."
     target = "https://entries.example/register"
     capture = assessment_request().evidence[0]
     snapshot = PageSnapshot(
@@ -1142,7 +1143,7 @@ def test_refresh_registration_href_must_match_the_cited_link():
         normalized_text=quote,
         primary_text=quote,
         text_hash=capture.text_hash,
-        links=(PageLink(target, "Register now"), PageLink("https://other.example", "Hotel")),
+        links=(PageLink(target, label), PageLink("https://other.example", "Hotel")),
     )
     evidence = CapturedPage(snapshot, capture.reference).as_agent_evidence()
     report = {
@@ -1152,11 +1153,42 @@ def test_refresh_registration_href_must_match_the_cited_link():
         "field_support": [{"field": "registration_url", "quote": quote, "evidence_keys": ["E1"]}],
     }
     result = assess_decision(report, evidence=(evidence,))
-    assert result.decision.proposed_fields.registration_url == target
-    report["observed_fields"]["registration_url"] = "https://other.example"
-    assert assess_decision(report, evidence=(evidence,)).metadata.failure_reason == (
-        "unverified_field_quote"
+    assert result.metadata.failure_reason == "unverified_field_quote"
+    assert "links" not in evidence.model_dump()
+
+
+@pytest.mark.parametrize(("title", "body", "accepted"), [
+    ("Amsterdam Marathon 2027", "Race on 17 oktober.", True),
+    ("Amsterdam Marathon", "2027 edition. Race on 17 oktober.", True),
+    ("Amsterdam Marathon", "Race on 17 oktober.", False),
+    ("2027 entry lottery", "Race on 17 oktober.", False),
+    ("Amsterdam Marathon 2026 / 2027", "Race on 17 oktober.", False),
+    ("Amsterdam Marathon 2027", "Archive 2026. Race on 17 oktober.", False),
+])
+def test_yearless_race_date_needs_an_unambiguous_edition(title, body, accepted):
+    capture = assessment_request().evidence[0].model_copy(
+        update={"title": title, "primary_text": body}
     )
+    report = {
+        **empty_report(), "observed_fields": {"event_date": "2027-10-17"},
+        "applicability": [update_applicability(applicable_fields=["event_date"])],
+        "field_support": [{"field": "event_date", "quote": "17 oktober", "evidence_keys": ["E1"]}],
+    }
+    result = assess_decision(report, evidence=(capture,))
+    assert (result.decision is not None and result.decision.proposed_fields is not None) == accepted
+
+
+def test_a_quote_cut_short_cannot_establish_a_different_entry_url():
+    target = "https://other.example/entry"
+    primary = f"Register at {target}/extra."
+    report = {
+        **empty_report(), "observed_fields": {"registration_url": target},
+        "applicability": [update_applicability(applicable_fields=["registration_url"])],
+        "field_support": [{"field": "registration_url", "quote": target, "evidence_keys": ["E1"]}],
+    }
+    capture = assessment_request().evidence[0].model_copy(update={"primary_text": primary})
+    result = assess_decision(report, evidence=(capture,))
+    assert result.metadata.failure_reason == "unverified_field_quote"
 
 
 def test_refresh_removes_unverified_field_and_its_summary_from_a_partial_report():
@@ -1181,6 +1213,19 @@ def test_refresh_removes_unverified_field_and_its_summary_from_a_partial_report(
 @pytest.mark.parametrize(
     ("field", "value", "quote", "accepted"),
     [
+        ("event_date", "2027-10-24", "Renntag ist der 24. Oktober 2027.", True),
+        ("event_date", "2026-12-06", "La carrera se celebró el 6 de diciembre de 2026.", True),
+        ("event_date", "2027-10-17", "De wedstrijd is op 17 oktober 2027.", True),
+        ("event_date", "2027-09-19", "The race is on Sept. 19, 2027.", True),
+        ("event_date", "2027-09-19", "Sunday, 19 September, 2027", True),
+        ("event_date", "2027-09-19", "19th of September 2027", True),
+        ("event_date", "2027-05-12", "12th May 2027", True),
+        ("event_date", "2027-05-12", "112 May 2027", False),
+        ("event_date", "2027-05-12", "12 May 20271", False),
+        ("event_date", "2027-05-12", "05/12/2027", False),
+        ("event_date", "2027-05-21", "21/05/2027", True),
+        ("event_date", "2027-03-07", "開催日：2027年3月7日", True),
+        ("event_date", "2027-11-12", "Lottery entries close on 12 November 2027.", False),
         ("event_date", "2031-01-01", "Registration is open.", False),
         ("event_date", "2027-05-12", "Race on May 21, 2027.", False),
         ("event_date", "2027-05-12", "Race on May 12, 2027.", True),
@@ -1772,3 +1817,155 @@ def test_single_page_conflict_requires_grounded_passages(second_quote):
     else:
         assert result.decision is None
         assert result.metadata.failure_reason == "unverified_field_quote"
+
+
+def test_refresh_withheld_changed_field_is_available_to_the_worker():
+    report = valid_update_decision()
+    report["observed_fields"]["event_date"] = "2027-05-12"
+    result = assess_decision(report)
+    assert result.decision.proposed_fields.changed_fields == {"registration_status"}
+    assert result.withheld_fields == {"event_date"}
+    assert not result.suspect_sources
+
+
+@pytest.mark.parametrize("with_citations", [True, False])
+def test_refresh_quarantines_other_edition_even_when_only_a_status_would_survive(with_citations):
+    quote = "The next marathon takes place on 19 September 2028."
+    capture = (
+        assessment_request()
+        .evidence[0]
+        .model_copy(update={"primary_text": quote + " Registration is open."})
+    )
+    report = valid_update_decision()
+    report["observed_fields"]["event_date"] = "2028-09-19"
+    if with_citations:
+        report["field_support"].append(
+            {"field": "event_date", "quote": quote, "evidence_keys": ["E1"]}
+        )
+        report["applicability"][0]["applicable_fields"].append("event_date")
+    typed = AgentOutputSchema(RefreshAssessment).validate_json(json.dumps(report))
+    result = assess_decision(
+        typed,
+        evidence=(capture,),
+        context=(FrozenContextField(name="event_date", value="2027-09-19"),),
+    )
+    assert result.decision.action == DecisionAction.INCONCLUSIVE
+    assert result.withheld_fields == {"registration_status", "event_date"}
+    assert result.suspect_sources == {capture.reference}
+    assert result.gap.purpose == "event_edition"
+
+
+@pytest.mark.parametrize("quote_on_named_page", [False, True])
+def test_invalid_window_unions_declared_applicable_and_quote_sources(quote_on_named_page):
+    base = assessment_request().evidence[0]
+    quote = "The new lottery opens next month."
+    pages = tuple(
+        base.model_copy(
+            update={
+                "reference": base.reference.model_copy(update={"content_hash": key * 64}),
+                "primary_text": "Registration is open. " + sentence,
+            }
+        )
+        for key, sentence in [
+            ("a", "2028 early entries"),
+            ("b", quote if quote_on_named_page else "2028 cutoff"),
+            ("c", quote),
+            ("d", "2027 entry page"),
+        ]
+    )
+    report = valid_update_decision()
+    report["observed_fields"]["registration_open_at"] = "2027-10-15"
+    report["field_support"][0]["evidence_keys"] = ["E1", "E2", "E3", "E4"]
+    report["field_support"].append(
+        {"field": "registration_open_at", "quote": quote, "evidence_keys": ["E2"]}
+    )
+    report["applicability"] = [
+        update_applicability(key, applicable_fields=["registration_status", "registration_open_at"])
+        for key in ["E1", "E2"]
+    ] + [update_applicability("E3"), update_applicability("E4")]
+    result = assess_decision(
+        report, evidence=pages, context=(FrozenContextField(name="event_date", value="2027-09-19"),)
+    )
+    assert result.decision.field_support[0].evidence == (pages[3].reference,)
+    assert result.suspect_sources == {page.reference for page in pages[:3]}
+    assert result.withheld_fields == {"registration_open_at"}
+
+
+@pytest.mark.parametrize(
+    ("window", "race_day", "purpose"),
+    [
+        ("2027-10-15", "2027-09-19", "event_edition"),
+        ("October", "", "registration_timing"),
+    ],
+)
+def test_unattributed_window_without_verified_facts_quarantines_all_captures(
+    window, race_day, purpose
+):
+    first = assessment_request().evidence[0]
+    second = first.model_copy(
+        update={
+            "reference": first.reference.model_copy(update={"content_hash": "b" * 64}),
+        }
+    )
+    report = {**empty_report(), "observed_fields": {"registration_open_at": window}}
+    result = assess_decision(
+        report,
+        evidence=(first, second),
+        context=(FrozenContextField(name="event_date", value=race_day),),
+    )
+    assert result.gap.purpose == purpose
+    assert result.suspect_sources == {first.reference, second.reference}
+    assert result.withheld_fields == {"registration_open_at"}
+
+
+def test_precision_requires_a_verified_registration_opening():
+    report = valid_update_decision()
+    report["observed_fields"].update(
+        registration_open_at="2027-05-12", registration_open_precision="date_only"
+    )
+    report["applicability"][0]["applicable_fields"].extend(
+        [
+            "registration_open_at",
+            "registration_open_precision",
+        ]
+    )
+    report["field_support"].extend(
+        [
+            {
+                "field": "registration_open_at",
+                "quote": "Entry opens 12 May.",
+                "evidence_keys": ["E1"],
+            },
+            {
+                "field": "registration_open_precision",
+                "quote": "Registration is open.",
+                "evidence_keys": ["E1"],
+            },
+        ]
+    )
+    result = assess_decision(report)
+    assert result.decision.proposed_fields.changed_fields == {"registration_status"}
+    assert result.withheld_fields == {"registration_open_at", "registration_open_precision"}
+
+
+def test_unquoted_window_does_not_hide_a_supported_same_year_race_date_correction():
+    first = assessment_request().evidence[0]
+    quote = "The new marathon date is 26 September 2027."
+    capture = first.model_copy(update={"primary_text": quote})
+    report = {
+        **empty_report(),
+        "observed_fields": {
+            "event_date": "2027-09-26",
+            "registration_open_at": "2027-09-24",
+        },
+        "applicability": [update_applicability(applicable_fields=["event_date"])],
+        "field_support": [{"field": "event_date", "quote": quote, "evidence_keys": ["E1"]}],
+    }
+    result = assess_decision(
+        report,
+        evidence=(capture,),
+        context=(FrozenContextField(name="event_date", value="2027-09-19"),),
+    )
+    assert result.decision.proposed_fields.changed_fields == {"event_date"}
+    assert result.withheld_fields == {"registration_open_at"}
+    assert not result.suspect_sources

@@ -584,6 +584,11 @@ def test_missing_precision_citation_still_routes_post_race_lottery_to_edition_se
     query = json.loads(scout["input"].split("\n", 1)[1])["query"]
     assert "event_edition" in query and "2027" in query
     assert count_proposed_event_updates(database_url=url) == 0
+    (assessment,) = (tmp_path / "runs" / result.run_id).glob("assessment-*.json")
+    audit = json.loads(assessment.read_text())["content"]
+    assert audit["withheld_fields"] == ["registration_open_at", "registration_open_precision"]
+    assert audit["suspect_sources"] == audit["decision"]["evidence"]
+    assert len(audit["suspect_sources"]) == 1
 
 
 def test_typed_refresh_request_captures_snippet_mismatch_then_proposes_supported_update(
@@ -2169,8 +2174,8 @@ def test_refresh_rejects_event_date_older_than_stored_event_date(tmp_path: Path)
     agent = FakeAgent(
         decide=lambda request: supported_update(
             request,
-            proposed_fields={"event_date": "2026-09-20"},
-            summary="A stale page still lists the previous edition date.",
+            proposed_fields={"event_date": "2027-06-20"},
+            summary="A stale page still lists an earlier date.",
         )
     )
 
@@ -2185,14 +2190,17 @@ def test_refresh_rejects_event_date_older_than_stored_event_date(tmp_path: Path)
     assert count_proposed_event_updates(database_url=url) == 0
 
 
-def test_refresh_accepts_event_date_later_than_stored_event_date(tmp_path: Path) -> None:
+@pytest.mark.parametrize("other_edition", ["2026-09-20", "2028-04-16"])
+def test_refresh_searches_tracked_edition_for_date_in_another_year(
+    tmp_path: Path, other_edition: str,
+) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)
     agent = FakeAgent(
         decide=lambda request: supported_update(
             request,
-            proposed_fields={"event_date": "2028-04-16"},
-            summary="The official page announces the next edition date.",
+            proposed_fields={"event_date": other_edition},
+            summary="The official page covers a different edition.",
         )
     )
 
@@ -2201,9 +2209,9 @@ def test_refresh_accepts_event_date_later_than_stored_event_date(tmp_path: Path)
 
     result = asyncio.run(service(tmp_path, url=url, agent=agent, fetch=fetch).refresh(source))
 
-    assert result.status.outcome == "proposal_created"
-    updates = list_proposed_event_updates(event_id=source.event.id, database_url=url)
-    assert updates[0].proposed_fields == {"event_date": "2028-04-16"}
+    assert result.status.outcome == "inconclusive"
+    assert "event_edition" in agent.scout_calls[0].query
+    assert not list_proposed_event_updates(event_id=source.event.id, database_url=url)
 
 
 PROFILE_URL = "https://news.example/karlsruhe-marathon-report"
@@ -2991,12 +2999,28 @@ def test_edition_search_does_not_follow_generic_links_when_scout_finds_nothing(t
     assert count_proposed_event_updates(database_url=db) == 0
 
 
-@pytest.mark.parametrize(("evidence_index", "expected"), [(0, "inconclusive"), (1, "no_change")])
-def test_post_race_capture_cannot_later_confirm_no_change(tmp_path, evidence_index, expected):
+@pytest.mark.parametrize(("evidence_index", "confirm_deadline", "expected"), [
+    (0, True, "inconclusive"), (1, False, "inconclusive"), (1, True, "no_change"),
+])
+def test_post_race_capture_cannot_later_confirm_no_change(
+    tmp_path, evidence_index, confirm_deadline, expected,
+):
     db = database_url(tmp_path)
-    source = tracked_source(db, replace(event_payload(), registration_status="closed"))
+    source = tracked_source(db, replace(
+        event_payload(), registration_status="closed", registration_close_at="2027-09-10",
+    ))
     archive = "https://baden.example/archive/2027/marathon"
     quote = "Registration closes on 1 October 2027."
+    current = "Baden Marathon 2027 registration closed on 10 September 2027."
+
+    def followup(request):
+        if not confirm_deadline:
+            return supported_no_change(request, evidence_index=evidence_index)
+        return supported_update(
+            request, proposed_fields={"registration_close_at": "2027-09-10"},
+            evidence_indexes=(evidence_index,), quotes={"registration_close_at": current},
+        )
+
     agent = FakeAgent(
         candidates=(ResearchCandidate(source_url=archive, title="2027 marathon", snippet="Entry"),),
         assessments=(
@@ -3004,12 +3028,12 @@ def test_post_race_capture_cannot_later_confirm_no_change(tmp_path, evidence_ind
                 request, proposed_fields={"registration_close_at": "2027-10-01"},
                 quotes={"registration_close_at": quote},
             ),
-            lambda request: supported_no_change(request, evidence_index=evidence_index),
+            followup,
         ),
     )
 
     async def fetch(url):
-        body = quote if url == source.url else "Baden Marathon 2027 registration is closed."
+        body = quote if url == source.url else current
         return snapshot(url, primary_text=body)
 
     result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
@@ -3081,24 +3105,27 @@ def test_unknown_chronology_requires_better_evidence(
     ("2027-09-19", "2028-09-26", "inconclusive"),
     (None, "2027-09-19", "inconclusive"),
 ])
-def test_registration_window_uses_proposed_race_day_within_tracked_edition(
+def test_registration_window_cannot_depend_on_an_unapproved_date_correction(
     tmp_path, stored, race, expected,
 ):
     db = database_url(tmp_path)
     source = tracked_source(db, replace(event_payload(), event_date=stored))
     fields = {"registration_close_at": "2027-09-20", "event_date": race}
-    quote = f"Registration closes on 2027-09-20 for the race on {race}."
+    quotes = {
+        "registration_close_at": "Registration closes on 2027-09-20.",
+        "event_date": f"The marathon has been rescheduled to {race}.",
+    }
     agent = FakeAgent(decide=lambda request: supported_update(
-        request, proposed_fields=fields, quotes=dict.fromkeys(fields, quote),
+        request, proposed_fields=fields, quotes=quotes,
     ))
 
     async def fetch(url):
-        return snapshot(url, primary_text=quote)
+        return snapshot(url, primary_text=" ".join(quotes.values()))
 
     result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
     assert result.status.outcome == expected
     assert [row.proposed_fields for row in list_proposed_event_updates(database_url=db)] == (
-        [fields] if expected == "proposal_created" else []
+        [{"event_date": race}] if expected == "proposal_created" else []
     )
 
 

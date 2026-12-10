@@ -333,8 +333,11 @@ class RefreshAssessment(AssessorTerminalDecision):
             if support_fields:
                 raise ValueError("Field support requires observed values.")
             return self
-        if not set(support_fields).issubset(self.observed_fields.changed_fields):
+        changed_fields = self.observed_fields.changed_fields
+        if not set(support_fields).issubset(changed_fields):
             raise ValueError("Field support requires a corresponding observed value.")
+        if not changed_fields:
+            return self
 
         applicability = {item.evidence_key: item for item in self.applicability}
         for support in self.field_support:
@@ -364,7 +367,6 @@ class RefreshAssessment(AssessorTerminalDecision):
                         "distance/category, and field applicability.",
                     )
 
-        changed_fields = self.observed_fields.changed_fields
         if any(
             conflict.field is None or conflict.field in changed_fields
             for conflict in self.conflicts

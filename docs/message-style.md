@@ -216,6 +216,10 @@ and full audit files out of the card.
 <b>Trust</b>: stored approved event source</blockquote>
 ```
 
+The example shows the size-limited card. Without a size limit, the card starts with
+field quotes, capture details, evidence and trust, then lists supported fields and
+conflicts, and ends with the run ID.
+
 System-authored suggestions display `<b>From</b>: Researcher worker`. Suggestions from
 Telegram subscribers keep their existing submitter and note formatting.
 

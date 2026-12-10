@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import datetime
 from enum import StrEnum
 from time import monotonic
 from typing import Annotated, Any, Literal, Protocol
@@ -24,7 +24,6 @@ from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
 from openai import APIError, LengthFinishReasonError
 from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
-from run4221.ingestion.page_snapshot import MAX_SNAPSHOT_LINKS, PageLink
 from run4221.researcher.budget import (
     BudgetCap,
     BudgetExhausted,
@@ -32,6 +31,7 @@ from run4221.researcher.budget import (
     JobBudgetTracker,
     ProviderCallLimits,
 )
+from run4221.researcher.date_evidence import supports_event_date
 from run4221.researcher.policy import (
     registration_window_is_invalid,
     source_domain,
@@ -105,8 +105,8 @@ Extract the facts that primary_text states about this race, edition and distance
 Always fill in observed_fields and field_support first. Record every independently
 supported value, including dates and standard registration status, with a short verbatim
 primary_text quote. Cite pages containing that exact wording. Quote the printed race date
-for event_date. For registration_url quote the URL, the link label or the registration
-notice on the registration page itself. If no tracked value is established, use
+for event_date. For registration_url quote the full URL printed in primary_text or the
+registration notice on the registration page itself. If no tracked value is established, use
 observed_fields=null and field_support=[]. Describe one material missing fact in gap, or use null.
 The host compares values and decides whether to fetch more evidence. A gap can coexist
 with a confirmed fact. Include that fact even if another field needs clarification.
@@ -170,7 +170,6 @@ class CapturedSnapshotEvidence(ResearchSchema):
     normalized_text: Annotated[str, Field(min_length=1, max_length=MAX_SNAPSHOT_TEXT_CHARS)]
     primary_text: Annotated[str, Field(max_length=MAX_SNAPSHOT_TEXT_CHARS)] = ""
     chrome_text: Annotated[str, Field(max_length=MAX_SNAPSHOT_TEXT_CHARS)] = ""
-    links: Annotated[tuple[PageLink, ...], Field(max_length=MAX_SNAPSHOT_LINKS, exclude=True)] = ()
     text_hash: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
     _validate_final_url = field_validator("final_url")(validate_http_url)
@@ -238,6 +237,9 @@ class AssessmentRunResult:
     gap: EvidenceGap | None = None
     error_code: str | None = None
     detail: str | None = None
+    # Host validation only. These values never come from the model's output schema.
+    withheld_fields: frozenset[EventUpdateField] = frozenset()
+    suspect_sources: frozenset[ArtifactReference] = frozenset()
 
 
 class AgentRunner(Protocol):
@@ -448,20 +450,13 @@ class ResearchAgentJob:
             )
 
         try:
-            decision = _resolve_assessor_decision(assessed, request)
+            return _resolve_assessor_decision(assessed, request, metadata)
         except _MissingEvidenceQuote:
             return self._rejected_assessment(metadata, "unverified_field_quote")
         except _UnknownEvidenceKey:
             return self._rejected_assessment(metadata, "unknown_evidence_key")
         except (TypeError, ValueError):
             return self._rejected_assessment(metadata, "evidence_resolution_failed")
-
-        return AssessmentRunResult(
-            state=AgentRunState.SUCCEEDED,
-            metadata=metadata,
-            decision=decision,
-            gap=assessed.gap if isinstance(assessed, RefreshAssessment) else None,
-        )
 
     @staticmethod
     def _rejected_assessment(metadata: AgentRunMetadata, reason: str) -> AssessmentRunResult:
@@ -690,7 +685,8 @@ class ResearchAgentJob:
 def _resolve_assessor_decision(
     assessed: AssessorTerminalDecision,
     request: AssessmentRequest,
-) -> ResearchDecision:
+    metadata: AgentRunMetadata,
+) -> AssessmentRunResult:
     evidence_by_key = {
         f"E{index}": item.reference for index, item in enumerate(request.evidence, start=1)
     }
@@ -707,6 +703,9 @@ def _resolve_assessor_decision(
     )
     captures = {item.reference: item for item in request.evidence}
     field_support: list[ResolvedFieldEvidenceSupport] = []
+    gap = assessed.gap if isinstance(assessed, RefreshAssessment) else None
+    suspect_sources: frozenset[ArtifactReference] = frozenset()
+    withheld_fields: frozenset[EventUpdateField] = frozenset()
     observed = assessed.observed_fields if isinstance(assessed, RefreshAssessment) else None
     if isinstance(assessed, RefreshAssessment) and observed is not None:
         for item in assessed.field_support:
@@ -722,9 +721,42 @@ def _resolve_assessor_decision(
                         evidence=verified,
                     )
                 )
-        if not field_support and assessed.field_support and assessed.gap is None:
-            raise _MissingEvidenceQuote
-        field_support = _withhold_unverified_windows(assessed, request, field_support)
+        suspect_sources = _suspect_edition_sources(
+            assessed, request, field_support, evidence_by_key
+        )
+        if not field_support and assessed.field_support and gap is None and not suspect_sources:
+            return AssessmentRunResult(
+                state=AgentRunState.INCONCLUSIVE,
+                metadata=replace(metadata, failure_reason="unverified_field_quote"),
+                error_code="evidence_validation_failed",
+                detail=_SAFE_DETAILS["evidence_validation_failed"],
+                withheld_fields=observed.changed_fields,
+            )
+        if suspect_sources:
+            safe_support = []
+            for item in field_support:
+                refs = tuple(ref for ref in item.evidence if ref not in suspect_sources)
+                if refs:
+                    safe_support.append(item.model_copy(update={"evidence": refs}))
+            field_support = safe_support
+        if not observed.registration_open_at or not any(
+            item.field is EventUpdateField.REGISTRATION_OPEN_AT for item in field_support
+        ):
+            field_support = [
+                item
+                for item in field_support
+                if item.field is not EventUpdateField.REGISTRATION_OPEN_PRECISION
+            ]
+        if suspect_sources and not field_support and gap is None:
+            race_day = next((f.value for f in request.context if f.name == "event_date"), None)
+            gap = EvidenceGap(
+                purpose="event_edition" if race_day else "registration_timing",
+                description=(
+                    f"Find the {race_day[:4]} race edition."
+                    if race_day
+                    else "Find a dated registration window for the tracked race."
+                ),
+            )
     conflicts = tuple(
         ResolvedEvidenceConflict(
             field=item.field,
@@ -761,14 +793,15 @@ def _resolve_assessor_decision(
                     field for field in observed.clear_fields if field in retained
                 ]
                 payload.update(action=DecisionAction.PROPOSE_UPDATE, proposed_fields=proposed)
-            if retained != observed.changed_fields:
+            withheld_fields = observed.changed_fields - retained
+            if withheld_fields:
                 payload["summary"] = (
                     "The cited evidence supports the listed fields."
                     if retained
                     else "No reported field could be verified."
                 )
                 payload["uncertainty"] = "One or more reported fields lacked verified evidence."
-    return ResearchDecision.model_validate(
+    decision = ResearchDecision.model_validate(
         {
             **payload,
             "evidence": list(dict.fromkeys(cited)),
@@ -777,56 +810,61 @@ def _resolve_assessor_decision(
             "conflicts": conflicts,
         }
     )
+    return AssessmentRunResult(
+        state=AgentRunState.SUCCEEDED,
+        metadata=metadata,
+        decision=decision,
+        gap=gap,
+        withheld_fields=withheld_fields,
+        suspect_sources=suspect_sources,
+    )
 
 
-def _withhold_unverified_windows(
+def _suspect_edition_sources(
     assessed: RefreshAssessment,
     request: AssessmentRequest,
     support: list[ResolvedFieldEvidenceSupport],
-) -> list[ResolvedFieldEvidenceSupport]:
-    """An unsupported next-edition window cannot lend its page to a registration claim."""
+    evidence_by_key: Mapping[str, ArtifactReference],
+) -> frozenset[ArtifactReference]:
+    """Attribute an edition mismatch before dropping a field from the queue payload."""
     observed = assessed.observed_fields
-    if not observed or not support:
-        return support
-    verified = {item.field for item in support}
+    if observed is None:
+        return frozenset()
     context = {item.name: item.value for item in request.context}
-    corrected_date = observed.event_date if EventUpdateField.EVENT_DATE in verified else None
-    race_day = tracked_race_day(context.get("event_date"), corrected_date)
-    refs = {f"E{i}": item.reference for i, item in enumerate(request.evidence, 1)}
-    suspect: set[ArtifactReference] = set()
-    unattributed = False
+    stored = context.get("event_date")
+    verified = {item.field for item in support}
+    event_date = observed.event_date
+    race_day = tracked_race_day(
+        stored, event_date if EventUpdateField.EVENT_DATE in verified else None
+    )
+
+    suspect_fields = set()
+    if event_date and stored and event_date != stored:
+        if EventUpdateField.EVENT_DATE not in verified or event_date[:4] != stored[:4]:
+            suspect_fields.add(EventUpdateField.EVENT_DATE)
     for field in (EventUpdateField.REGISTRATION_OPEN_AT, EventUpdateField.REGISTRATION_CLOSE_AT):
         value = getattr(observed, field.value)
-        if field in verified or not value:
-            continue
-        if not registration_window_is_invalid(value, race_day, context.get("timezone", "")):
-            continue
-        keys = {
-            key
-            for item in assessed.field_support
-            if item.field == field
-            for key in item.evidence_keys
+        if value and registration_window_is_invalid(value, race_day, context.get("timezone", "")):
+            suspect_fields.add(field)
+
+    suspect: set[ArtifactReference] = set()
+    for field in suspect_fields:
+        items = [item for item in assessed.field_support if item.field == field]
+        keys = {key for item in items for key in item.evidence_keys}
+        keys.update(
+            item.evidence_key for item in assessed.applicability if field in item.applicable_fields
+        )
+        quoted = {
+            page.reference
+            for page in request.evidence
+            if any(item.quote in page.primary_text for item in items)
         }
-        if not keys:
-            keys = {
-                item.evidence_key
-                for item in assessed.applicability
-                if field in item.applicable_fields
-            }
-        if keys or len(refs) == 1:
-            suspect.update(refs[key] for key in keys or refs)
-        else:
-            unattributed = True
-    if not suspect and not unattributed:
-        return support
-    retained = []
-    for item in support:
-        if unattributed and item.field is not EventUpdateField.EVENT_DATE:
-            continue
-        remaining = tuple(ref for ref in item.evidence if ref not in suspect)
-        if remaining:
-            retained.append(item.model_copy(update={"evidence": remaining}))
-    return retained
+        refs = {evidence_by_key[key] for key in keys} | quoted
+        # A fabricated quote cannot identify its source, even if the model gave it a key.
+        if not refs or (items and not quoted):
+            refs = set(evidence_by_key.values())
+        suspect.update(refs)
+    return frozenset(suspect)
 
 
 def _capture_supports(
@@ -838,7 +876,7 @@ def _capture_supports(
     if len(quote) < 2 or quote not in capture.primary_text:
         return False
     if support.field is EventUpdateField.EVENT_DATE and value is not None:
-        return _quote_contains_event_date(quote, value)
+        return supports_event_date(value, quote, capture.primary_text, capture.title or "")
     if support.field is EventUpdateField.REGISTRATION_URL:
         url = value if value is not None else support.withdrawn_value
         if not url:
@@ -846,10 +884,7 @@ def _capture_supports(
         # The quote itself can end in the middle of a URL in the primary text.
         if _contains_exact_url(quote, url) and _contains_exact_url(capture.primary_text, url):
             return True
-        return value is not None and (
-            value == capture.final_url
-            or any(link.url == value and link.text and link.text in quote for link in capture.links)
-        )
+        return value is not None and value == capture.final_url
     return True
 
 
@@ -858,26 +893,6 @@ def _contains_exact_url(text: str, url: str) -> bool:
         token == url or token.rstrip(".,;:!?)") == url
         for token in re.findall(r"""https?://[^\s<>"']+""", text)
     )
-
-
-def _quote_contains_event_date(quote: str, value: str) -> bool:
-    try:
-        race_date = date.fromisoformat(value)
-    except ValueError:
-        return False
-    day, month, year = race_date.day, race_date.month, race_date.year
-    month_name = rf"(?:{race_date:%B}|{race_date:%b}\.?)"
-    day_number = rf"0?{day}(?:st|nd|rd|th)?"
-    formats = [
-        value,
-        rf"0?{day}\.0?{month}\.{year}",
-        rf"{day_number}\.?\s+{month_name}\s+{year}",
-        rf"{month_name}\s+{day_number},?\s+{year}",
-    ]
-    if day > 12 or day == month:  # Slash-separated dates can be day-first or month-first.
-        formats.extend([rf"0?{day}/0?{month}/{year}", rf"0?{month}/0?{day}/{year}"])
-    pattern = r"(?<!\w)(?:" + "|".join(formats) + r")(?!\w)"
-    return re.search(pattern, quote, re.IGNORECASE) is not None
 
 
 class _MissingEvidenceQuote(ValueError):

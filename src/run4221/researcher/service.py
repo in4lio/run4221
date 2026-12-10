@@ -327,7 +327,8 @@ class ResearcherService:
         seen_gaps: set[str] = set()
         successful_captures = 1
         completed_web_searches = 0
-        invalid_window_sources: set[ArtifactReference] = set()
+        suspect_sources: set[ArtifactReference] = set()
+        withheld_evidence: dict[EventUpdateField, set[ArtifactReference]] = {}
 
         while True:
             assessment = await self.agent.assess(
@@ -355,18 +356,39 @@ class ResearcherService:
                         RunOutcome.INCONCLUSIVE,
                         "Terminal decision failed host schema validation.",
                     )
-                invalid_window_sources.update(_invalid_registration_sources(decision, frozen_event))
-                editions = {item.event_edition for item in decision.applicability}
                 claimed_sources = {
                     ref for item in decision.field_support for ref in item.evidence
                 }
                 if decision.action is DecisionAction.NO_CHANGE:
                     claimed_sources.update(decision.evidence)
-                needs_targeted_search = (
-                    frozen_event.event_date is not None
-                    and AssessmentVerdict.REJECTED in editions
-                    and AssessmentVerdict.CONFIRMED not in editions
-                ) or not invalid_window_sources.isdisjoint(claimed_sources)
+                invalid_sources, date_only = _edition_limits(decision, frozen_event)
+                invalid_sources.update(assessment.suspect_sources)
+                if frozen_event.event_date:
+                    invalid_sources.update(
+                        item.evidence for item in decision.applicability
+                        if item.event_edition is AssessmentVerdict.REJECTED
+                    )
+                suspect_sources.update(invalid_sources)
+                needs_edition_evidence = bool(invalid_sources or suspect_sources & claimed_sources)
+                reported = {item.field for item in decision.field_support}
+                decision = _retain_refresh_support(
+                    decision, suspect_sources, withheld_evidence, date_only=date_only
+                )
+                retained = {item.field for item in decision.field_support}
+                for field in retained:
+                    withheld_evidence.pop(field, None)
+                for field in assessment.withheld_fields | (reported - retained):
+                    cited = {
+                        item.evidence for item in decision.applicability
+                        if field in item.applicable_fields
+                    }
+                    withheld_evidence.setdefault(field, set()).update(
+                        cited or {capture.reference for capture in captures}
+                    )
+                independent_changes = _changed_supported_fields(decision, frozen_fields)
+                needs_targeted_search = needs_edition_evidence and not (
+                    independent_changes or (retained and not withheld_evidence)
+                )
                 if needs_targeted_search:
                     if frozen_event.event_date:
                         evidence_gap = EvidenceGap(
@@ -378,8 +400,14 @@ class ResearcherService:
                             purpose=EvidenceRequestPurpose.REGISTRATION_TIMING,
                             description="Find a dated registration window for the tracked race.",
                         )
-                elif evidence_gap and not _needs_followup(evidence_gap, decision, frozen_fields):
-                    evidence_gap = None
+                elif evidence_gap:
+                    if needs_edition_evidence and evidence_gap.purpose in {
+                        EvidenceRequestPurpose.EVENT_EDITION,
+                        EvidenceRequestPurpose.REGISTRATION_TIMING,
+                    }:
+                        evidence_gap = None
+                    elif not _needs_followup(evidence_gap, decision, frozen_fields):
+                        evidence_gap = None
                 observed = decision.proposed_fields
                 if (
                     evidence_gap is None
@@ -559,12 +587,14 @@ class ResearcherService:
             completed_purposes.add(purpose)
 
         if decision.action in {DecisionAction.NO_CHANGE, DecisionAction.INCONCLUSIVE}:
-            if decision.action is DecisionAction.NO_CHANGE and not await asyncio.to_thread(
-                self._valid_refresh_no_change,
-                decision,
-                captures=tuple(captures),
-                event=frozen_event,
-                anchor_url=source.url,
+            if decision.action is DecisionAction.NO_CHANGE and (
+                withheld_evidence or not await asyncio.to_thread(
+                    self._valid_refresh_no_change,
+                    decision,
+                    captures=tuple(captures),
+                    event=frozen_event,
+                    anchor_url=source.url,
+                )
             ):
                 return await self._finish_without_queue(
                     run_id,
@@ -642,7 +672,8 @@ class ResearcherService:
             )
             observed = decision.proposed_fields
             confirmed = (
-                not decision.conflicts
+                not withheld_evidence
+                and not decision.conflicts
                 and observed is not None
                 and any(
                     set(item.evidence).issubset(qualified)
@@ -1162,6 +1193,14 @@ class ResearcherService:
                     result.decision.model_dump(mode="json") if result.decision is not None else None
                 ),
                 "gap": result.gap.model_dump(mode="json") if result.gap is not None else None,
+                "withheld_fields": sorted(field.value for field in result.withheld_fields),
+                "suspect_sources": [
+                    ref.model_dump(mode="json")
+                    for ref in sorted(
+                        result.suspect_sources,
+                        key=lambda ref: (ref.run_id, ref.artifact_name, ref.content_hash),
+                    )
+                ],
                 "error_code": result.error_code,
                 "detail": result.detail,
             },
@@ -1479,7 +1518,6 @@ class CapturedPage:
             normalized_text=self.snapshot.normalized_text,
             primary_text=self.snapshot.primary_text,
             chrome_text=self.snapshot.chrome_text,
-            links=self.snapshot.links,
             text_hash=self.snapshot.text_hash,
         )
 
@@ -1515,16 +1553,23 @@ def _event_context(event: TrackedEvent, approved_source_url: str) -> tuple[Froze
     return tuple(FrozenContextField(name=name, value=str(value)) for name, value in values.items())
 
 
-def _invalid_registration_sources(
+def _edition_limits(
     decision: ResearchDecision, event: TrackedEvent
-) -> set[ArtifactReference]:
-    """Withhold unparseable windows and windows later than the local race day."""
+) -> tuple[set[ArtifactReference], bool]:
+    """Find wrong-edition captures and windows that depend on an unapproved race date."""
     observed = decision.proposed_fields
     if observed is None:
-        return set()
+        return set(), False
     race_day = tracked_race_day(event.event_date, observed.event_date)
     sources: set[ArtifactReference] = set()
+    date_only = False
     for support in decision.field_support:
+        if support.field is EventUpdateField.EVENT_DATE:
+            if event.event_date and observed.event_date and (
+                event.event_date[:4] != observed.event_date[:4]
+            ):
+                sources.update(support.evidence)
+            continue
         if support.field not in {
             EventUpdateField.REGISTRATION_OPEN_AT, EventUpdateField.REGISTRATION_CLOSE_AT
         }:
@@ -1532,7 +1577,49 @@ def _invalid_registration_sources(
         value = getattr(observed, support.field.value)
         if value and registration_window_is_invalid(value, race_day, event.timezone):
             sources.update(support.evidence)
-    return sources
+        elif value and event.event_date and race_day != event.event_date:
+            if registration_window_is_invalid(value, event.event_date, event.timezone):
+                date_only = True
+    return sources, date_only
+
+
+def _retain_refresh_support(
+    decision: ResearchDecision,
+    suspect_sources: set[ArtifactReference],
+    withheld_evidence: dict[EventUpdateField, set[ArtifactReference]],
+    *,
+    date_only: bool,
+) -> ResearchDecision:
+    """Keep only independently supported fields and their actual citations."""
+    observed = decision.proposed_fields
+    if observed is None or not (suspect_sources or withheld_evidence or date_only):
+        return decision
+    support = []
+    for item in decision.field_support:
+        if date_only and item.field is not EventUpdateField.EVENT_DATE:
+            continue
+        refs = tuple(
+            ref for ref in item.evidence
+            if ref not in suspect_sources and ref not in withheld_evidence.get(item.field, ())
+        )
+        if refs:
+            support.append(item.model_copy(update={"evidence": refs}))
+    if tuple(support) == decision.field_support:
+        return decision
+    fields = {item.field: getattr(observed, item.field.value) for item in support}
+    if EventUpdateField.REGISTRATION_OPEN_AT not in fields:
+        fields.pop(EventUpdateField.REGISTRATION_OPEN_PRECISION, None)
+        support = [item for item in support if item.field in fields]
+    return decision.model_copy(update={
+        "action": DecisionAction.PROPOSE_UPDATE if support else DecisionAction.INCONCLUSIVE,
+        "summary": (
+            "The cited evidence supports the listed changes."
+            if support else "No reported change has independent supporting evidence."
+        ),
+        "proposed_fields": _normalized_proposed_changes(fields) if support else None,
+        "field_support": tuple(support),
+        "evidence": list(dict.fromkeys(ref for item in support for ref in item.evidence)),
+    })
 
 
 def _needs_followup(
