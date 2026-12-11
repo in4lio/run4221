@@ -54,6 +54,7 @@ class ResearcherSettings(BaseSettings):
     status_only: bool = False
     status_model: str | None = Field(default=None, min_length=1)
     schedule_enabled: bool = False
+    schedule_event_id: str | None = Field(default=None, min_length=1)
     rendering_enabled: bool = False
     interval_seconds: int = Field(default=3_600, ge=60, le=604_800)
     artifact_dir: str = Field(default="data/research_runs", min_length=1)
