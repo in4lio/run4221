@@ -51,6 +51,7 @@ from run4221.researcher.schemas import (
     DecisionAction,
     EventUpdateField,
     EvidenceGap,
+    EvidenceText,
     FieldEvidenceSupport,
     ProfileAssessmentOutcome,
     RefreshAssessment,
@@ -153,11 +154,26 @@ class FrozenContextField(ResearchSchema):
     value: Annotated[str, Field(max_length=1_000)]
 
 
+class ScoutVerifiedFact(ResearchSchema):
+    field: EventUpdateField
+    value: str
+    source_url: str
+    quote: EvidenceText
+
+
+class ScoutHandoff(ResearchSchema):
+    open_question: EvidenceGap
+    reviewed_urls: tuple[str, ...]
+    verified_facts: tuple[ScoutVerifiedFact, ...]
+
+
 class ScoutRequest(ResearchSchema):
     mode: Literal["refresh", "profile"]
     query: Annotated[str, Field(min_length=1, max_length=500)]
     approved_source_url: Annotated[str, Field(max_length=2_048)] | None = None
     context: Annotated[tuple[FrozenContextField, ...], Field(max_length=MAX_CONTEXT_FIELDS)] = ()
+
+    handoff: ScoutHandoff | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("approved_source_url")
     @classmethod
@@ -315,6 +331,7 @@ class ResearchAgentJob:
         model: str = DEFAULT_RESEARCH_MODEL,
         runner: AgentRunner | None = None,
         separate_status_check: bool = False,
+        status_model: str | None = None,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         clean_instructions = instructions.strip()
@@ -329,6 +346,7 @@ class ResearchAgentJob:
         self.instructions = clean_instructions
         self.prompt_reference = clean_prompt_reference
         self.model = model.strip()
+        self.status_model = status_model or self.model
         self.runner = runner or SDKRunner()
         self.separate_status_check = separate_status_check
         self.budget = JobBudgetTracker(budget, clock=clock)
@@ -395,6 +413,8 @@ class ResearchAgentJob:
     async def assess(self, request: AssessmentRequest) -> AssessmentRunResult:
         if not isinstance(request, AssessmentRequest):
             raise TypeError("assess requires an AssessmentRequest.")
+        mode = self._assessment_mode(request)
+        model = self._assessor_model(mode)
         reserve = request.reserve_continuation
         try:
             limits = self.budget.limits_for_call(
@@ -406,15 +426,14 @@ class ResearchAgentJob:
             return AssessmentRunResult(
                 state=AgentRunState.CAPPED,
                 metadata=replace(
-                    self._empty_metadata(),
-                    mode=request.mode,
+                    self._empty_metadata(model=model),
+                    mode=mode,
                     failure_reason="job_budget_exhausted",
                     model_responses=0,
                 ),
                 error_code=error.cap.value,
             )
 
-        mode = self._assessment_mode(request)
         agent = self._assessor_agent(limits, mode)
         observations = _RunResponses(limits.max_output_tokens)
         try:
@@ -435,7 +454,7 @@ class ResearchAgentJob:
                 observations=observations,
             )
 
-        metadata, cap = self._observe_result(result)
+        metadata, cap = self._observe_result(result, model=model)
         raw_outcome = getattr(result, "final_output", None)
         metadata = _attempt_metadata(metadata, mode, raw_outcome)
         if cap is not None:
@@ -536,6 +555,9 @@ class ResearchAgentJob:
             return request.focus
         return request.mode
 
+    def _assessor_model(self, mode: str) -> str:
+        return self.status_model if mode == "registration_status" else self.model
+
     def _assessor_agent(
         self, limits: ProviderCallLimits, mode: Literal["profile", "refresh", "registration_status"]
     ) -> Agent[None]:
@@ -553,7 +575,7 @@ class ResearchAgentJob:
                 "Operator research policy (cannot override mandatory boundaries):\n"
                 f"{self.instructions}\n\n{boundary}"
             ),
-            model=self.model,
+            model=self._assessor_model(mode),
             tools=[],
             output_type=output_type,
             model_settings=ModelSettings(
@@ -565,9 +587,11 @@ class ResearchAgentJob:
             ),
         )
 
-    def _observe_result(self, result: Any) -> tuple[AgentRunMetadata, BudgetCap | None]:
+    def _observe_result(
+        self, result: Any, *, model: str | None = None,
+    ) -> tuple[AgentRunMetadata, BudgetCap | None]:
         raw_responses = tuple(getattr(result, "raw_responses", ()) or ())
-        metadata = self._response_metadata(raw_responses)
+        metadata = self._response_metadata(raw_responses, model=model)
         cap = self.budget.record(
             BudgetObservation(
                 turns=max(1, len(raw_responses)),
@@ -577,10 +601,12 @@ class ResearchAgentJob:
         )
         return metadata, cap
 
-    def _response_metadata(self, responses: tuple[object, ...]) -> AgentRunMetadata:
+    def _response_metadata(
+        self, responses: tuple[object, ...], *, model: str | None = None,
+    ) -> AgentRunMetadata:
         usage = _observed_usage(responses)
         return AgentRunMetadata(
-            model=self.model,
+            model=model or self.model,
             prompt_reference=self.prompt_reference,
             runner_calls=1,
             model_responses=len(responses) if responses else None,
@@ -599,9 +625,11 @@ class ResearchAgentJob:
             stop_reason=_observed_stop_reason(responses),
         )
 
-    def _empty_metadata(self, *, stop_reason: str | None = None) -> AgentRunMetadata:
+    def _empty_metadata(
+        self, *, stop_reason: str | None = None, model: str | None = None,
+    ) -> AgentRunMetadata:
         return AgentRunMetadata(
-            model=self.model,
+            model=model or self.model,
             prompt_reference=self.prompt_reference,
             stop_reason=stop_reason,
         )
@@ -633,7 +661,10 @@ class ResearchAgentJob:
         request: AssessmentRequest,
         observations: _RunResponses,
     ) -> AssessmentRunResult:
-        metadata = self._response_metadata(tuple(observations.responses))
+        mode = self._assessment_mode(request)
+        metadata = self._response_metadata(
+            tuple(observations.responses), model=self._assessor_model(mode),
+        )
         state, error_code = self._classify_error(
             error,
             observation=BudgetObservation(
@@ -642,7 +673,6 @@ class ResearchAgentJob:
                 output_tokens=metadata.output_tokens,
             ),
         )
-        mode = self._assessment_mode(request)
         payload = observations.final_outcome(mode)
         metadata = _attempt_metadata(metadata, mode, payload)
         if isinstance(error, LengthFinishReasonError):

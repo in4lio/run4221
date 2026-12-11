@@ -39,7 +39,8 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     runner = FakeRunner(fake_result({"facts": facts, "conflicting_status": conflict,
                                      "confidence": 0.9}))
     job = ResearchAgentJob(instructions="Assess the captures.", prompt_reference="test",
-                           budget=ResearchBudget(), separate_status_check=True, runner=runner)
+                           budget=ResearchBudget(), separate_status_check=True, runner=runner,
+                           status_model="gpt-6.1-terra")
     request = assessment_request()
     page = request.evidence[0].model_copy(update={
         "fetched_at": datetime.fromisoformat(as_of).replace(tzinfo=UTC),
@@ -53,6 +54,7 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     result = asyncio.run(job.assess(request))
     agent = runner.calls[0]["starting_agent"]
     assert agent.output_type is RegistrationStatusCheck and agent.tools == []
+    assert agent.model == result.metadata.model == "gpt-6.1-terra"
     assert result.metadata.failure_reason == failure
     if failure:
         assert result.decision is None

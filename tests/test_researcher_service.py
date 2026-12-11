@@ -410,6 +410,53 @@ def test_refresh_keeps_lottery_dates_while_looking_for_standard_entry_status(tmp
     assert find_event(source.event.id, db) == source.event
 
 
+@pytest.mark.parametrize("new_page", [True, False])
+def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_path, new_page):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    url = "https://baden.example/marathon/registration-faq"
+    window = "Marathon applications ended on November 12, 2026."
+
+    def intake(request):
+        assert request.focus is None
+        return supported_update(
+            request, proposed_fields={"registration_close_at": "2026-11-12",
+                                      "registration_status": "open"},
+            quotes={"registration_close_at": window, "registration_status": "uncited"},
+        )
+
+    def verdict(request):
+        assert request.focus == "registration_status"
+        assert len(request.evidence) == (2 if new_page else 1)
+        return supported_update(request, proposed_fields={"registration_status": "closed"},
+                                evidence_indexes=(-1,), quotes={"registration_status": window})
+
+    agent = FakeAgent(assessments=[intake, verdict], candidates=[ResearchCandidate(
+        source_url=url if new_page else source.url, title="Baden Marathon 2027",
+        snippet="Marathon entry information.", event_date=source.event.event_date,
+    )])
+    async def fetch(address):
+        return snapshot(address, title="Baden Marathon 2027", primary_text=window)
+
+    worker = service(tmp_path, url=db, agent=agent, fetch=fetch)
+    worker.status_only = True
+    worker.persist_queue = False
+    result = asyncio.run(worker.refresh(source))
+    assert agent.call_order == ["assess", "scout", "assess"]
+    [scout] = agent.scout_calls
+    assert scout.handoff.open_question.purpose == "registration_status"
+    assert scout.handoff.reviewed_urls == (source.url,)
+    [fact] = scout.handoff.verified_facts
+    assert (fact.field, fact.value, fact.quote) == ("registration_close_at", "2026-11-12", window)
+    assert result.queue_reference is None
+    assert result.status.status == "succeeded"
+    [artifact] = (tmp_path / "runs" / result.run_id).glob("shadow_proposal-*.json")
+    proposal = json.loads(artifact.read_bytes())["content"]["proposed_fields"]
+    assert proposal["registration_status"] == "closed"
+    assert not list_proposed_event_updates(database_url=db)
+    assert find_event(source.event.id, db) == source.event
+
+
 def test_refresh_discards_unchanged_echoed_fields_and_their_support(tmp_path: Path) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)

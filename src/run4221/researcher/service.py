@@ -35,8 +35,10 @@ from run4221.researcher.agent import (
     AssessmentRunResult,
     CapturedSnapshotEvidence,
     FrozenContextField,
+    ScoutHandoff,
     ScoutRequest,
     ScoutRunResult,
+    ScoutVerifiedFact,
 )
 from run4221.researcher.artifacts import ResearchArtifactStore
 from run4221.researcher.policy import (
@@ -236,6 +238,7 @@ class ResearcherService:
         budget: ResearchBudget,
         fetch_snapshot: SnapshotFetcher = fetch_page_snapshot,
         fetch_enriched_snapshot: EnrichedSnapshotFetcher = fetch_enriched_page_snapshot,
+        status_only: bool = False,
         persist_queue: bool = True,
         on_run_started: Callable[[str], None] | None = None,
     ) -> None:
@@ -245,6 +248,7 @@ class ResearcherService:
         self.budget = budget
         self.fetch_snapshot = fetch_snapshot
         self.fetch_enriched_snapshot = fetch_enriched_snapshot
+        self.status_only = status_only
         self.persist_queue = persist_queue
         self.on_run_started = on_run_started
 
@@ -343,6 +347,7 @@ class ResearcherService:
 
         async def extend_evidence(
             evidence_gap: EvidenceGap, *, needs_targeted_search: bool,
+            handoff: ScoutHandoff | None = None,
         ) -> None:
             nonlocal successful_captures, completed_web_searches
             normalized_gap = " ".join(evidence_gap.description.casefold().split())
@@ -395,9 +400,10 @@ class ResearcherService:
                         ),
                         approved_source_url=source.url,
                         context=context,
+                        handoff=handoff,
                     )
                 )
-                await asyncio.to_thread(self._record_scout, run_id, source.url, scout)
+                await asyncio.to_thread(self._record_scout, run_id, source.url, scout, handoff)
                 if scout.state is not AgentRunState.SUCCEEDED:
                     raise _RefreshLookupStopped(
                         _AGENT_TERMINAL_STATES[scout.state],
@@ -413,7 +419,13 @@ class ResearcherService:
                     scout.candidates,
                     event=frozen_event,
                     approved_source_url=source.url,
-                ) or linked_candidate_urls
+                )
+                if handoff:
+                    reviewed = {normalize_url(url) for url in handoff.reviewed_urls}
+                    candidate_urls = tuple(
+                        url for url in candidate_urls if normalize_url(url) not in reviewed
+                    )
+                candidate_urls = candidate_urls or linked_candidate_urls
             if not candidate_urls:
                 raise _RefreshLookupStopped(
                     RunState.SKIPPED,
@@ -471,12 +483,47 @@ class ResearcherService:
             captured_final_urls.add(normalize_url(qualified.snapshot.final_url))
             completed_purposes.add(purpose)
 
+        if self.status_only:
+            # First read the organizer page for context. The status assessor owns the final
+            # status decision, including when a search yields no additional usable page.
+            intake = await self.agent.assess(AssessmentRequest(
+                mode="refresh", context=context, evidence=(captured.as_agent_evidence(),),
+                reserve_continuation=True,
+            ))
+            await asyncio.to_thread(self._record_assessment, run_id, source.url, intake)
+            gap = EvidenceGap(
+                purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
+                description="Is standard public entry available for this edition and distance?",
+            )
+            suspect_sources.update(intake.suspect_sources)
+            if intake.decision:
+                invalid, _ = _edition_limits(intake.decision, frozen_event)
+                suspect_sources.update(invalid)
+                suspect_sources.update(
+                    item.evidence for item in intake.decision.applicability
+                    if AssessmentVerdict.REJECTED in (
+                        item.event_identity, item.event_edition, item.distance_category,
+                    )
+                )
+            handoff = self._status_handoff(
+                gap, intake, captured, frozen_event, source.url, suspect_sources,
+            )
+            try:
+                await extend_evidence(gap, needs_targeted_search=True, handoff=handoff)
+            except _RefreshLookupStopped as stop:
+                await asyncio.to_thread(
+                    self.artifacts.write_artifact, run_id, artifact_type="lookup_stop",
+                    source_url=source.url, content={"state": stop.state.value, "detail": str(stop)},
+                )
+
         while True:
             assessment = await self.agent.assess(
                 AssessmentRequest(
                     mode="refresh",
+                    focus="registration_status" if self.status_only else None,
                     reserve_continuation=(
-                        len(captures) == 1 and self.budget.max_static_pages_per_job > 1
+                        not self.status_only and len(captures) == 1
+                        and self.budget.max_static_pages_per_job > 1
                     ),
                     context=context,
                     evidence=tuple(item.as_agent_evidence() for item in captures),
@@ -490,7 +537,7 @@ class ResearcherService:
                 # and require a new, qualified capture before the final assessment.
                 limit = assessment.metadata.output_token_limit
                 if not (
-                    len(captures) == 1
+                    not self.status_only and len(captures) == 1
                     and assessment.state in {AgentRunState.INCONCLUSIVE, AgentRunState.CAPPED}
                     and assessment.metadata.failure_reason in {
                         "provider_output_truncated", "call_output_budget_exhausted"
@@ -515,6 +562,14 @@ class ResearcherService:
                         RunState.SKIPPED,
                         RunOutcome.INCONCLUSIVE,
                         "Terminal decision failed host schema validation.",
+                    )
+                if (self.status_only and decision.proposed_fields
+                        and decision.proposed_fields.changed_fields != {
+                            EventUpdateField.REGISTRATION_STATUS,
+                        }):
+                    return await self._finish_without_queue(
+                        run_id, source.url, RunState.SKIPPED, RunOutcome.INCONCLUSIVE,
+                        "Status assessment returned a field outside the requested scope.",
                     )
                 claimed_sources = {
                     ref for item in decision.field_support for ref in item.evidence
@@ -792,6 +847,11 @@ class ResearcherService:
                 validation_reason=validation_reason,
             )
         if not self.persist_queue:
+            if self.status_only:
+                await asyncio.to_thread(
+                    self.artifacts.write_artifact, run_id, artifact_type="shadow_proposal",
+                    source_url=source.url, content=prepared_decision.model_dump(mode="json"),
+                )
             return await self._finish_without_queue(
                 run_id,
                 source.url,
@@ -1226,11 +1286,46 @@ class ResearcherService:
         reference = await asyncio.to_thread(self.artifacts.write_page_snapshot, run_id, snapshot)
         return CapturedPage(snapshot=snapshot, reference=reference)
 
+    def _status_handoff(
+        self, gap: EvidenceGap, intake: AssessmentRunResult, page: CapturedPage,
+        event: TrackedEvent, anchor_url: str, suspect_sources: set[ArtifactReference],
+    ) -> ScoutHandoff:
+        facts = []
+        decision = intake.decision
+        if (
+            intake.state is AgentRunState.SUCCEEDED and decision and decision.proposed_fields
+            and page.reference not in suspect_sources
+            and self._valid_cited_references(decision, captures=(page,))
+            and page.reference in _qualified_capture_references(
+                (page,), event, anchor_url=anchor_url,
+            )
+        ):
+            _, date_only = _edition_limits(decision, event)
+            retained = _retain_refresh_support(
+                decision, suspect_sources, {},
+                frozenset({page.reference}), date_only=date_only,
+            )
+            for item in retained.field_support:
+                value = getattr(retained.proposed_fields, item.field.value)
+                if item.field == EventUpdateField.EVENT_DATE and event.event_date != value:
+                    continue
+                if (item.field != EventUpdateField.REGISTRATION_STATUS and value and item.quote
+                        and item.quote in page.snapshot.primary_text):
+                    facts.append(ScoutVerifiedFact(
+                        field=item.field, value=value, source_url=page.snapshot.final_url,
+                        quote=item.quote,
+                    ))
+        return ScoutHandoff(
+            open_question=gap, verified_facts=tuple(facts),
+            reviewed_urls=tuple(dict.fromkeys((page.snapshot.source_url, page.snapshot.final_url))),
+        )
+
     def _record_scout(
         self,
         run_id: str,
         source_url: str,
         result: ScoutRunResult,
+        handoff: ScoutHandoff | None = None,
     ) -> ArtifactReference:
         return self.artifacts.write_artifact(
             run_id,
@@ -1239,6 +1334,7 @@ class ResearcherService:
             content={
                 "state": result.state.value,
                 "metadata": asdict(result.metadata),
+                **({"handoff": handoff.model_dump(mode="json")} if handoff else {}),
                 "candidates": [
                     candidate.model_dump(mode="json") for candidate in result.candidates
                 ],

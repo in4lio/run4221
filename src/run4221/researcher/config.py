@@ -49,6 +49,8 @@ class ResearcherSettings(BaseSettings):
     )
     model: str = Field(default="gpt-5.6-luna", min_length=1)
     separate_status_check: bool = False
+    status_only: bool = False
+    status_model: str | None = Field(default=None, min_length=1)
     schedule_enabled: bool = False
     rendering_enabled: bool = False
     interval_seconds: int = Field(default=3_600, ge=60, le=604_800)
