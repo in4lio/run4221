@@ -82,8 +82,13 @@ class ResearchEngine:
                 prompt_reference=prompt_reference,
                 budget=budget,
                 model=self._settings.model,
+                separate_status_check=(
+                    self._settings.separate_status_check or self._settings.status_only
+                ),
+                status_model=self._settings.status_model,
             ),
             budget=budget,
+            status_only=self._settings.status_only,
             persist_queue=persist_queue,
             on_run_started=on_run_started,
         )

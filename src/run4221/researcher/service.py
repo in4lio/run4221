@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from datetime import date
 from typing import Protocol
 from urllib.parse import urlparse
 
@@ -16,10 +17,11 @@ from run4221.db.research import (
     admit_proposed_update,
     normalize_url,
 )
-from run4221.events import TrackedEvent
+from run4221.events import DISTANCE_LABELS, TrackedEvent
 from run4221.ingestion.event_identity import (
     conflicts_with_event_identity,
     event_identity_tokens,
+    matches_distance_url,
 )
 from run4221.ingestion.page_snapshot import (
     PageFetchError,
@@ -34,24 +36,31 @@ from run4221.researcher.agent import (
     AssessmentRunResult,
     CapturedSnapshotEvidence,
     FrozenContextField,
+    ScoutHandoff,
     ScoutRequest,
     ScoutRunResult,
+    ScoutVerifiedFact,
 )
 from run4221.researcher.artifacts import ResearchArtifactStore
-from run4221.researcher.policy import source_domain
+from run4221.researcher.policy import (
+    registration_window_is_invalid,
+    source_domain,
+    tracked_race_day,
+)
 from run4221.researcher.schemas import (
     ArtifactReference,
     AssessmentVerdict,
     DecisionAction,
     EventProfileDraft,
     EventUpdateField,
-    EvidenceRequest,
+    EvidenceGap,
     EvidenceRequestPurpose,
     ProposedEventChanges,
     ResearchBudget,
     ResearchCandidate,
     ResearchDecision,
     ResearchRunStatus,
+    ResolvedFieldEvidenceSupport,
     RunOutcome,
     RunState,
 )
@@ -212,6 +221,12 @@ class ProfileJobResult:
     located: bool = False
 
 
+class _RefreshLookupStopped(Exception):
+    def __init__(self, state: RunState, detail: str) -> None:
+        super().__init__(detail)
+        self.state = state
+
+
 class ResearcherService:
     """Deterministic bridge from captured evidence to proposal-only queues."""
 
@@ -224,6 +239,7 @@ class ResearcherService:
         budget: ResearchBudget,
         fetch_snapshot: SnapshotFetcher = fetch_page_snapshot,
         fetch_enriched_snapshot: EnrichedSnapshotFetcher = fetch_enriched_page_snapshot,
+        status_only: bool = False,
         persist_queue: bool = True,
         on_run_started: Callable[[str], None] | None = None,
     ) -> None:
@@ -233,6 +249,7 @@ class ResearcherService:
         self.budget = budget
         self.fetch_snapshot = fetch_snapshot
         self.fetch_enriched_snapshot = fetch_enriched_snapshot
+        self.status_only = status_only
         self.persist_queue = persist_queue
         self.on_run_started = on_run_started
 
@@ -253,12 +270,14 @@ class ResearcherService:
         )
         self._announce_run(run_id)
         try:
-            async with asyncio.timeout(self.budget.max_wall_time_seconds_per_job):
+            deadline = asyncio.get_running_loop().time() + self.budget.max_wall_time_seconds_per_job
+            async with asyncio.timeout_at(deadline):
                 return await self._refresh_started(
                     run_id,
                     source,
                     frozen_event,
                     frozen_fields,
+                    deadline,
                 )
         except TimeoutError:
             return await self._finish_without_queue(
@@ -286,6 +305,7 @@ class ResearcherService:
         source: ResearchSourceRecord,
         frozen_event: TrackedEvent,
         frozen_fields: dict[str, object],
+        deadline: float,
     ) -> ResearchJobResult:
         try:
             captured = await self._capture(run_id, source.url)
@@ -318,95 +338,57 @@ class ResearcherService:
         context = _event_context(frozen_event, source.url)
         captured_final_urls = {normalize_url(captured.snapshot.final_url)}
         completed_purposes: set[EvidenceRequestPurpose] = set()
-        normalized_queries: set[str] = set()
+        seen_gaps: set[str] = set()
         successful_captures = 1
         completed_web_searches = 0
+        suspect_sources: set[ArtifactReference] = set()
+        # An empty set requires clean evidence after a wrong-edition claim. None means
+        # a legacy assessment omitted the value, so a later report cannot confirm it.
+        pending_changes: dict[EventUpdateField, set[str | None] | None] = {}
 
-        while True:
-            assessment = await self.agent.assess(
-                AssessmentRequest(
-                    mode="refresh",
-                    context=context,
-                    evidence=tuple(item.as_agent_evidence() for item in captures),
-                )
-            )
-            await asyncio.to_thread(self._record_assessment, run_id, source.url, assessment)
-            if assessment.state is not AgentRunState.SUCCEEDED:
-                return await self._finish_agent_outcome(run_id, source.url, assessment)
-            if assessment.decision is not None:
-                try:
-                    decision = ResearchDecision.model_validate(
-                        assessment.decision.model_dump(mode="python")
-                    )
-                except Exception:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
-                        RunState.SKIPPED,
-                        RunOutcome.INCONCLUSIVE,
-                        "Terminal decision failed host schema validation.",
-                    )
-                break
-
-            evidence_request = assessment.evidence_request
-            if not isinstance(evidence_request, EvidenceRequest):
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
-                    RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "Assessment returned neither a terminal decision nor a valid evidence request.",
-                )
-            normalized_query = _normalize_refresh_query(evidence_request.query)
-            purpose = evidence_request.purpose
+        async def extend_evidence(
+            evidence_gap: EvidenceGap, *, needs_targeted_search: bool,
+            handoff: ScoutHandoff | None = None,
+        ) -> None:
+            nonlocal successful_captures, completed_web_searches
+            normalized_gap = " ".join(evidence_gap.description.casefold().split())
+            purpose = evidence_gap.purpose
             if len(completed_purposes) >= MAX_REFRESH_CONTINUATIONS:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
+                raise _RefreshLookupStopped(
                     RunState.CAPPED,
-                    RunOutcome.INCONCLUSIVE,
                     "Refresh continuation budget was exhausted.",
                 )
-            if normalized_query in normalized_queries or purpose in completed_purposes:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
+            if normalized_gap in seen_gaps or purpose in completed_purposes:
+                raise _RefreshLookupStopped(
                     RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
-                    "Assessment repeated an already completed evidence query or purpose.",
+                    "Assessment repeated a previous evidence gap or purpose.",
                 )
             capture_limit = min(
                 MAX_REFRESH_CAPTURES,
                 self.budget.max_static_pages_per_job,
             )
             if successful_captures >= capture_limit:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
+                raise _RefreshLookupStopped(
                     RunState.CAPPED,
-                    RunOutcome.INCONCLUSIVE,
                     "Refresh page-capture budget was exhausted.",
-            )
+                )
 
-            normalized_queries.add(normalized_query)
+            seen_gaps.add(normalized_gap)
             linked_candidate_urls = _refresh_link_candidate_urls(
                 tuple(captures),
-                request=evidence_request,
+                request=evidence_gap,
                 event=frozen_event,
                 approved_source_url=source.url,
                 captured_final_urls=frozenset(captured_final_urls),
             )
             candidate_urls = linked_candidate_urls
-            if not candidate_urls:
-                if completed_web_searches >= min(
-                    MAX_REFRESH_WEB_SEARCHES,
-                    self.budget.max_web_searches_per_job,
-                ):
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
+            search_limit = min(MAX_REFRESH_WEB_SEARCHES, self.budget.max_web_searches_per_job)
+            if not candidate_urls or (
+                needs_targeted_search and completed_web_searches < search_limit
+            ):
+                if completed_web_searches >= search_limit:
+                    raise _RefreshLookupStopped(
                         RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
                         "Refresh web-search budget was exhausted.",
                     )
                 scout = await self.agent.scout(
@@ -415,21 +397,22 @@ class ResearcherService:
                         query=_targeted_refresh_query(
                             frozen_event,
                             source.url,
-                            evidence_request,
+                            evidence_gap,
                         ),
                         approved_source_url=source.url,
                         context=context,
+                        handoff=handoff,
                     )
                 )
-                await asyncio.to_thread(self._record_scout, run_id, source.url, scout)
+                await asyncio.to_thread(self._record_scout, run_id, source.url, scout, handoff)
                 if scout.state is not AgentRunState.SUCCEEDED:
-                    return await self._finish_agent_outcome(run_id, source.url, scout)
+                    raise _RefreshLookupStopped(
+                        _AGENT_TERMINAL_STATES[scout.state],
+                        scout.detail or scout.error_code or "Agent returned no usable decision.",
+                    )
                 if scout.metadata.web_search_calls > 1:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
+                    raise _RefreshLookupStopped(
                         RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
                         "Refresh scout exceeded its one-search provider cap.",
                     )
                 completed_web_searches += scout.metadata.web_search_calls
@@ -438,12 +421,15 @@ class ResearcherService:
                     event=frozen_event,
                     approved_source_url=source.url,
                 )
+                if handoff:
+                    reviewed = {normalize_url(url) for url in handoff.reviewed_urls}
+                    candidate_urls = tuple(
+                        url for url in candidate_urls if normalize_url(url) not in reviewed
+                    )
+                candidate_urls = candidate_urls or linked_candidate_urls
             if not candidate_urls:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
+                raise _RefreshLookupStopped(
                     RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
                     "No same-domain qualified search or captured-link candidate URL was found.",
                 )
 
@@ -451,11 +437,8 @@ class ResearcherService:
             rejected_candidates: list[str] = []
             for candidate_url in candidate_urls:
                 if successful_captures >= capture_limit:
-                    return await self._finish_without_queue(
-                        run_id,
-                        source.url,
+                    raise _RefreshLookupStopped(
                         RunState.CAPPED,
-                        RunOutcome.INCONCLUSIVE,
                         "Refresh page-capture budget was exhausted.",
                     )
                 try:
@@ -489,11 +472,8 @@ class ResearcherService:
                 qualified = followup
                 break
             if qualified is None:
-                return await self._finish_without_queue(
-                    run_id,
-                    source.url,
+                raise _RefreshLookupStopped(
                     RunState.SKIPPED,
-                    RunOutcome.INCONCLUSIVE,
                     (
                         "Targeted search produced no new qualified captured evidence: "
                         + "; ".join(rejected_candidates)[:700]
@@ -504,13 +484,269 @@ class ResearcherService:
             captured_final_urls.add(normalize_url(qualified.snapshot.final_url))
             completed_purposes.add(purpose)
 
+        if self.status_only:
+            # First read the organizer page for context. The status assessor owns the final
+            # status decision, including when a search yields no additional usable page.
+            intake = await self.agent.assess(AssessmentRequest(
+                mode="refresh", context=context, evidence=(captured.as_agent_evidence(),),
+                reserve_continuation=True,
+            ))
+            await asyncio.to_thread(self._record_assessment, run_id, source.url, intake)
+            gap = EvidenceGap(
+                purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
+                description="Is standard public entry available for this edition and distance?",
+            )
+            handoff_suspects = set(intake.suspect_sources)
+            if intake.decision:
+                invalid, _ = _edition_limits(intake.decision, frozen_event)
+                handoff_suspects.update(invalid)
+                rejected = [
+                    item for item in intake.decision.applicability
+                    if AssessmentVerdict.REJECTED in (
+                        item.event_identity, item.event_edition, item.distance_category,
+                    )
+                ]
+                handoff_suspects.update(item.evidence for item in rejected)
+                # Identity and distance describe the whole page. A different edition's
+                # registration window can coexist with a current entry notice.
+                suspect_sources.update(
+                    item.evidence for item in rejected
+                    if AssessmentVerdict.REJECTED in (item.event_identity, item.distance_category)
+                    or EventUpdateField.REGISTRATION_STATUS in item.applicable_fields
+                    or EventUpdateField.EVENT_DATE in item.applicable_fields
+                )
+                observed = intake.decision.proposed_fields
+                race_date = (observed.event_date if observed else None) or (
+                    intake.withheld_values.get(EventUpdateField.EVENT_DATE)
+                )
+                if (race_date and frozen_event.event_date
+                        and race_date[:4] != frozen_event.event_date[:4]):
+                    suspect_sources.update(handoff_suspects)
+            else:
+                suspect_sources.update(handoff_suspects)
+            handoff = self._status_handoff(
+                gap, intake, captured, frozen_event, source.url, handoff_suspects,
+            )
+            try:
+                await extend_evidence(gap, needs_targeted_search=True, handoff=handoff)
+            except _RefreshLookupStopped as stop:
+                await asyncio.to_thread(
+                    self.artifacts.write_artifact, run_id, artifact_type="lookup_stop",
+                    source_url=source.url, content={"state": stop.state.value, "detail": str(stop)},
+                )
+
+        while True:
+            assessment = await self.agent.assess(
+                AssessmentRequest(
+                    mode="refresh",
+                    focus="registration_status" if self.status_only else None,
+                    reserve_continuation=(
+                        not self.status_only and len(captures) == 1
+                        and self.budget.max_static_pages_per_job > 1
+                    ),
+                    context=context,
+                    evidence=tuple(item.as_agent_evidence() for item in captures),
+                )
+            )
+            await asyncio.to_thread(self._record_assessment, run_id, source.url, assessment)
+            evidence_gap = assessment.gap
+            needs_targeted_search = False
+            if assessment.state is not AgentRunState.SUCCEEDED:
+                # A clipped initial report supplies no facts. Use its reserved search
+                # and require a new, qualified capture before the final assessment.
+                limit = assessment.metadata.output_token_limit
+                if not (
+                    not self.status_only and len(captures) == 1
+                    and assessment.state in {AgentRunState.INCONCLUSIVE, AgentRunState.CAPPED}
+                    and assessment.metadata.failure_reason in {
+                        "provider_output_truncated", "call_output_budget_exhausted"
+                    }
+                    and limit is not None and limit < self.budget.max_output_tokens_per_job
+                ):
+                    return await self._finish_agent_outcome(run_id, source.url, assessment)
+                evidence_gap = EvidenceGap(
+                    purpose=EvidenceRequestPurpose.EVENT_EDITION,
+                    description="Find the official race edition and its standard entry conditions.",
+                )
+                needs_targeted_search = True
+            elif assessment.decision is not None:
+                try:
+                    decision = ResearchDecision.model_validate(
+                        assessment.decision.model_dump(mode="python")
+                    )
+                except Exception:
+                    return await self._finish_without_queue(
+                        run_id,
+                        source.url,
+                        RunState.SKIPPED,
+                        RunOutcome.INCONCLUSIVE,
+                        "Terminal decision failed host schema validation.",
+                    )
+                if (self.status_only and decision.proposed_fields
+                        and decision.proposed_fields.changed_fields != {
+                            EventUpdateField.REGISTRATION_STATUS,
+                        }):
+                    return await self._finish_without_queue(
+                        run_id, source.url, RunState.SKIPPED, RunOutcome.INCONCLUSIVE,
+                        "Status assessment returned a field outside the requested scope.",
+                    )
+                claimed_sources = {
+                    ref for item in decision.field_support for ref in item.evidence
+                }
+                if decision.action is DecisionAction.NO_CHANGE:
+                    claimed_sources.update(decision.evidence)
+                invalid_sources, date_only = _edition_limits(decision, frozen_event)
+                invalid_sources.update(assessment.suspect_sources)
+                if frozen_event.event_date:
+                    invalid_sources.update(
+                        item.evidence for item in decision.applicability
+                        if item.event_edition is AssessmentVerdict.REJECTED
+                    )
+                suspect_sources.update(invalid_sources)
+                needs_edition_evidence = bool(invalid_sources or suspect_sources & claimed_sources)
+                reported = {
+                    item.field: getattr(decision.proposed_fields, item.field.value)
+                    for item in decision.field_support
+                }
+                qualified = _qualified_capture_references(
+                    tuple(captures), frozen_event, anchor_url=source.url
+                )
+                decision = _retain_refresh_support(
+                    decision, suspect_sources, pending_changes, qualified, date_only=date_only
+                )
+                retained = {item.field for item in decision.field_support}
+                for field in retained:
+                    pending_changes.pop(field, None)
+                for field in assessment.withheld_fields | (reported.keys() - retained):
+                    if field in assessment.withheld_values:
+                        value = assessment.withheld_values[field]
+                        if value == frozen_fields[field]:
+                            continue
+                    elif field in reported:
+                        value = reported[field]
+                        if value == frozen_fields[field] and field not in pending_changes:
+                            continue
+                    else:
+                        pending_changes[field] = None
+                        continue
+                    cited = {
+                        item.evidence for item in decision.applicability
+                        if field in item.applicable_fields
+                    } or {capture.reference for capture in captures}
+                    values = pending_changes.setdefault(field, set())
+                    # A different edition cannot supply a competing value for this race.
+                    # Still require fresh, qualified support before confirming this field.
+                    if values is not None and (cited - suspect_sources) & qualified:
+                        values.add(value)
+                independent_changes = _changed_supported_fields(decision, frozen_fields)
+                needs_targeted_search = needs_edition_evidence and not (
+                    independent_changes or (retained and not pending_changes)
+                )
+                if needs_targeted_search:
+                    if frozen_event.event_date:
+                        evidence_gap = EvidenceGap(
+                            purpose=EvidenceRequestPurpose.EVENT_EDITION,
+                            description=f"Find the {frozen_event.event_date[:4]} race edition.",
+                        )
+                    else:
+                        evidence_gap = EvidenceGap(
+                            purpose=EvidenceRequestPurpose.REGISTRATION_TIMING,
+                            description="Find a dated registration window for the tracked race.",
+                        )
+                elif evidence_gap:
+                    if needs_edition_evidence and evidence_gap.purpose in {
+                        EvidenceRequestPurpose.EVENT_EDITION,
+                        EvidenceRequestPurpose.REGISTRATION_TIMING,
+                    }:
+                        evidence_gap = None
+                    elif not _needs_followup(evidence_gap, decision, frozen_fields):
+                        evidence_gap = None
+                observed = decision.proposed_fields
+                if (
+                    evidence_gap is None
+                    and len(captures) == 1
+                    and observed is not None
+                    and observed.changed_fields == {EventUpdateField.EVENT_DATE}
+                    and observed.event_date == frozen_event.event_date
+                    and observed.event_date is not None
+                ):
+                    registration = EvidenceGap(
+                        purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
+                        description="The overview confirms the date. Check the registration page.",
+                    )
+                    if _refresh_link_candidate_urls(
+                        tuple(captures),
+                        request=registration,
+                        event=frozen_event,
+                        approved_source_url=source.url,
+                        captured_final_urls=frozenset(captured_final_urls),
+                    ):
+                        evidence_gap = registration
+                if evidence_gap is None:
+                    break
+            if not isinstance(evidence_gap, EvidenceGap):
+                return await self._finish_without_queue(
+                    run_id,
+                    source.url,
+                    RunState.SKIPPED,
+                    RunOutcome.INCONCLUSIVE,
+                    "Assessment returned neither verified facts nor a specific evidence gap.",
+                )
+            try:
+                await extend_evidence(evidence_gap, needs_targeted_search=needs_targeted_search)
+            except _RefreshLookupStopped as stop:
+                return await self._finish_without_queue(
+                    run_id, source.url, stop.state, RunOutcome.INCONCLUSIVE, str(stop),
+                )
+
+        # An independently verified window can still go to moderation if the optional
+        # status lookup exhausts its budget. Reserve time for the single queue admission.
+        observed = decision.proposed_fields
+        if (
+            frozen_event.registration_status == "unknown"
+            and observed is not None
+            and (observed.registration_open_at or observed.registration_close_at)
+            and observed.registration_status in {None, "unknown"}
+            and EvidenceRequestPurpose.REGISTRATION_STATUS not in completed_purposes
+        ):
+            status_gap = EvidenceGap(
+                purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
+                description="Find the current status of standard public entry for this edition.",
+            )
+            try:
+                async with asyncio.timeout_at(deadline - 1):
+                    await extend_evidence(status_gap, needs_targeted_search=True)
+                    status_request = AssessmentRequest(
+                        mode="refresh", context=context, focus="registration_status",
+                        evidence=tuple(page.as_agent_evidence() for page in captures),
+                    )
+                    status_result = await self.agent.assess(status_request)
+                    await asyncio.to_thread(
+                        self._record_assessment, run_id, source.url, status_result,
+                    )
+                    fresh = status_result.decision
+                    if (
+                        status_result.state is AgentRunState.SUCCEEDED and fresh is not None
+                        and self._valid_cited_references(fresh, captures=tuple(captures))
+                    ):
+                        decision = _merge_status_evidence(
+                            decision, status_result, frozen_event, pending_changes, suspect_sources,
+                            _qualified_capture_references(
+                                tuple(captures), frozen_event, anchor_url=source.url,
+                            ),
+                        )
+            except (_RefreshLookupStopped, TimeoutError):
+                pass
+
         if decision.action in {DecisionAction.NO_CHANGE, DecisionAction.INCONCLUSIVE}:
-            if decision.action is DecisionAction.NO_CHANGE and not await asyncio.to_thread(
-                self._valid_refresh_no_change,
-                decision,
-                captures=tuple(captures),
-                event=frozen_event,
-                anchor_url=source.url,
+            if decision.action is DecisionAction.NO_CHANGE and (
+                pending_changes or not await asyncio.to_thread(
+                    self._valid_refresh_no_change,
+                    decision,
+                    captures=tuple(captures),
+                    event=frozen_event,
+                    anchor_url=source.url,
+                )
             ):
                 return await self._finish_without_queue(
                     run_id,
@@ -551,12 +787,55 @@ class ResearcherService:
             )
 
         changed_fields = _changed_supported_fields(decision, frozen_fields)
+        withheld = None
+        for item in decision.field_support:
+            field = item.field.value
+            if field not in changed_fields or changed_fields[field] is not None:
+                continue
+            reason = None
+            if item.withdrawn_value is not None and item.withdrawn_value != frozen_fields[field]:
+                reason = "withdrawn_value_mismatch"
+            elif item.field is EventUpdateField.EVENT_DATE and not _supports_date_withdrawal(
+                frozen_event, item, tuple(captures)
+            ):
+                reason = "unconfirmed_date_withdrawal"
+            if reason:
+                del changed_fields[field]
+                withheld = reason
+        if withheld:
+            if not changed_fields:
+                return await self._finish_without_queue(
+                    run_id,
+                    source.url,
+                    RunState.SKIPPED,
+                    RunOutcome.INCONCLUSIVE,
+                    "The source did not confirm withdrawal of the stored value.",
+                    validation_reason=withheld,
+                )
+            decision = decision.model_copy(
+                update={
+                    "summary": "The quoted source supports the listed changes. "
+                    "A separate withdrawal could not be confirmed."
+                }
+            )
         if not changed_fields:
+            observed = decision.proposed_fields
+            confirmed = (
+                not pending_changes
+                and not decision.conflicts
+                and observed is not None
+                and any(
+                    set(item.evidence).issubset(qualified)
+                    and getattr(observed, item.field.value) not in {None, "", "unknown"}
+                    and getattr(observed, item.field.value) == frozen_fields[item.field.value]
+                    for item in decision.field_support
+                )
+            )
             return await self._finish_without_queue(
                 run_id,
                 source.url,
-                RunState.SKIPPED,
-                RunOutcome.NO_CHANGE,
+                RunState.SUCCEEDED if confirmed else RunState.SKIPPED,
+                RunOutcome.NO_CHANGE if confirmed else RunOutcome.INCONCLUSIVE,
                 "No supported tracked-event field changed.",
             )
         if _proposes_stale_event_date(changed_fields, frozen_event):
@@ -570,7 +849,7 @@ class ResearcherService:
                 RunOutcome.INCONCLUSIVE,
                 "Proposed event date is older than the stored event date.",
             )
-        prepared_decision = self._validated_refresh_update(
+        prepared_decision, validation_reason = self._validated_refresh_update(
             decision,
             captures=tuple(captures),
             event=frozen_event,
@@ -584,8 +863,14 @@ class ResearcherService:
                 RunState.SKIPPED,
                 RunOutcome.INCONCLUSIVE,
                 "Update decision failed captured support, applicability, or conflict validation.",
+                validation_reason=validation_reason,
             )
         if not self.persist_queue:
+            if self.status_only:
+                await asyncio.to_thread(
+                    self.artifacts.write_artifact, run_id, artifact_type="shadow_proposal",
+                    source_url=source.url, content=prepared_decision.model_dump(mode="json"),
+                )
             return await self._finish_without_queue(
                 run_id,
                 source.url,
@@ -698,7 +983,8 @@ class ResearcherService:
     async def _profile_started(self, run_id: str, url: str) -> ProfileJobResult:
         # The root fetch plus every enrichment sub-fetch of BOTH captures must
         # stay inside the static-page budget for the whole job.
-        first_linked_pages = max(0, self.budget.max_static_pages_per_job - 1)
+        locate_reserve = int(self.budget.max_web_searches_per_job > 0)
+        first_linked_pages = max(0, self.budget.max_static_pages_per_job - 1 - locate_reserve)
         try:
             captured = await self._capture_enriched(
                 run_id,
@@ -757,6 +1043,15 @@ class ResearcherService:
                 RunOutcome.INCONCLUSIVE,
                 "Profile locate-search budget was exhausted.",
             )
+        pages_left = self.budget.max_static_pages_per_job - captured.snapshot.pages_attempted
+        if pages_left < 1:
+            return await self._finish_profile(
+                run_id,
+                url,
+                RunState.CAPPED,
+                RunOutcome.INCONCLUSIVE,
+                "Profile page budget was exhausted before locating the official page.",
+            )
         context = _profile_locate_context(url, decision.draft)
         scout = await self.agent.scout(
             ScoutRequest(
@@ -812,10 +1107,7 @@ class ResearcherService:
             official = await self._capture_enriched(
                 run_id,
                 official_url,
-                max_linked_pages=max(
-                    0,
-                    self.budget.max_static_pages_per_job - 1 - first_linked_pages,
-                ),
+                max_linked_pages=pages_left - 1,
             )
         except PageFetchError as error:
             return await self._finish_profile(
@@ -1014,11 +1306,46 @@ class ResearcherService:
         reference = await asyncio.to_thread(self.artifacts.write_page_snapshot, run_id, snapshot)
         return CapturedPage(snapshot=snapshot, reference=reference)
 
+    def _status_handoff(
+        self, gap: EvidenceGap, intake: AssessmentRunResult, page: CapturedPage,
+        event: TrackedEvent, anchor_url: str, suspect_sources: set[ArtifactReference],
+    ) -> ScoutHandoff:
+        facts = []
+        decision = intake.decision
+        if (
+            intake.state is AgentRunState.SUCCEEDED and decision and decision.proposed_fields
+            and page.reference not in suspect_sources
+            and self._valid_cited_references(decision, captures=(page,))
+            and page.reference in _qualified_capture_references(
+                (page,), event, anchor_url=anchor_url,
+            )
+        ):
+            _, date_only = _edition_limits(decision, event)
+            retained = _retain_refresh_support(
+                decision, suspect_sources, {},
+                frozenset({page.reference}), date_only=date_only,
+            )
+            for item in retained.field_support:
+                value = getattr(retained.proposed_fields, item.field.value)
+                if item.field == EventUpdateField.EVENT_DATE and event.event_date != value:
+                    continue
+                if (item.field != EventUpdateField.REGISTRATION_STATUS and value and item.quote
+                        and item.quote in page.snapshot.primary_text):
+                    facts.append(ScoutVerifiedFact(
+                        field=item.field, value=value, source_url=page.snapshot.final_url,
+                        quote=item.quote,
+                    ))
+        return ScoutHandoff(
+            open_question=gap, verified_facts=tuple(facts),
+            reviewed_urls=tuple(dict.fromkeys((page.snapshot.source_url, page.snapshot.final_url))),
+        )
+
     def _record_scout(
         self,
         run_id: str,
         source_url: str,
         result: ScoutRunResult,
+        handoff: ScoutHandoff | None = None,
     ) -> ArtifactReference:
         return self.artifacts.write_artifact(
             run_id,
@@ -1027,6 +1354,7 @@ class ResearcherService:
             content={
                 "state": result.state.value,
                 "metadata": asdict(result.metadata),
+                **({"handoff": handoff.model_dump(mode="json")} if handoff else {}),
                 "candidates": [
                     candidate.model_dump(mode="json") for candidate in result.candidates
                 ],
@@ -1055,11 +1383,16 @@ class ResearcherService:
                 "decision": (
                     result.decision.model_dump(mode="json") if result.decision is not None else None
                 ),
-                "evidence_request": (
-                    result.evidence_request.model_dump(mode="json")
-                    if result.evidence_request is not None
-                    else None
-                ),
+                "gap": result.gap.model_dump(mode="json") if result.gap is not None else None,
+                "withheld_fields": sorted(field.value for field in result.withheld_fields),
+                "withheld_values": dict(sorted(result.withheld_values.items())),
+                "suspect_sources": [
+                    ref.model_dump(mode="json")
+                    for ref in sorted(
+                        result.suspect_sources,
+                        key=lambda ref: (ref.run_id, ref.artifact_name, ref.content_hash),
+                    )
+                ],
                 "error_code": result.error_code,
                 "detail": result.detail,
             },
@@ -1095,20 +1428,20 @@ class ResearcherService:
         event: TrackedEvent,
         changed_fields: dict[str, object],
         anchor_url: str | None = None,
-    ) -> ResearchDecision | None:
+    ) -> tuple[ResearchDecision | None, str | None]:
         retained_support = tuple(
             item for item in decision.field_support if item.field.value in changed_fields
         )
         if set(item.field.value for item in retained_support) != set(changed_fields):
-            return None
+            return None, "missing_field_support"
         cited = set(decision.evidence)
         if not cited or any(
             not set(item.evidence).issubset(cited) for item in retained_support
         ):
-            return None
+            return None, "uncited_support"
         qualified = _qualified_capture_references(captures, event, anchor_url=anchor_url)
         if any(not set(item.evidence).issubset(qualified) for item in retained_support):
-            return None
+            return None, "unqualified_support_capture"
         try:
             return ResearchDecision.model_validate(
                 {
@@ -1116,9 +1449,9 @@ class ResearcherService:
                     "proposed_fields": _normalized_proposed_changes(changed_fields),
                     "field_support": retained_support,
                 }
-            )
+            ), None
         except Exception:
-            return None
+            return None, "normalized_decision_invalid"
 
     def _valid_cited_references(
         self,
@@ -1163,8 +1496,15 @@ class ResearcherService:
         state: RunState,
         outcome: RunOutcome,
         detail: str,
+        *,
+        validation_reason: str | None = None,
     ) -> ResearchJobResult:
-        status = ResearchRunStatus(status=state, outcome=outcome, detail=detail[:1_000])
+        status = ResearchRunStatus(
+            status=state,
+            outcome=outcome,
+            detail=detail[:1_000],
+            validation_reason=validation_reason,
+        )
         terminal = await asyncio.to_thread(
             self.artifacts.finalize_without_queue,
             run_id,
@@ -1241,6 +1581,60 @@ def _draft_matches_capture(draft: EventProfileDraft, snapshot: PageSnapshot) -> 
         draft.official_url,
         snapshot.final_url,
     )
+
+
+def _supports_date_withdrawal(
+    event: TrackedEvent, support: ResolvedFieldEvidenceSupport, captures: tuple[CapturedPage, ...]
+) -> bool:
+    """Only admit an explicit retraction of this exact scheduled race date."""
+    if not event.event_date:
+        return False
+    try:
+        previous = date.fromisoformat(event.event_date)
+    except ValueError:
+        return False
+    month = previous.strftime("%B")
+    day, year = previous.day, previous.year
+    named_date = rf"(?:{previous.isoformat()}|{day} {month} {year}|{month} {day},? {year})"
+    # Conservative admission for destructive edits. Other wording needs manual review.
+    race_date = r"(?:the |our )?(?:previously (?:confirmed |announced )?)?(?:race|event) date"
+    retraction = re.compile(
+        rf"(?:we (?:have )?|the organi[sz]er (?:has )?)"
+        rf"(?:withdrawn|withdrew|retracted) {race_date} (?:of |on )?{named_date}"
+        rf"|{race_date} (?:of |on )?{named_date} (?:has been|is) (?:withdrawn|retracted)",
+        re.IGNORECASE,
+    )
+    # A retraction can also announce a new date. Require an undated current schedule.
+    unscheduled = re.compile(
+        r"no (?:new|replacement) (?:race |event )?date (?:is confirmed|has been (?:set|announced))"
+        r"|(?:the |a )?(?:new|replacement) (?:race |event )?date (?:is|has) yet to be announced",
+        re.IGNORECASE,
+    )
+    for capture in captures:
+        if capture.reference not in support.evidence:
+            continue
+        primary = capture.snapshot.primary_text
+        for heading in (capture.snapshot.title, f"{event.name} {year}", event.name):
+            if heading and primary.startswith(heading + " "):
+                primary = primary[len(heading) :].lstrip()
+                break
+        statements = [
+            sentence.rstrip(".").strip() for sentence in re.split(r"(?<=[.!?])\s+", primary)
+        ]
+        if len(statements) < 2 or not unscheduled.fullmatch(statements[-1]):
+            continue
+        if support.quote and statements[-1] not in support.quote:
+            continue
+        # A redundant confirmation of the withdrawal can separate the two sentences.
+        # Any other intervening or later statement could change the schedule.
+        before_unscheduled = statements[:-1]
+        if before_unscheduled[-1].casefold() == "that date is no longer valid":
+            before_unscheduled.pop()
+        if before_unscheduled and retraction.fullmatch(before_unscheduled[-1]) and (
+            support.quote is None or before_unscheduled[-1] in support.quote
+        ):
+            return True
+    return False
 
 
 def _proposes_stale_event_date(
@@ -1351,24 +1745,199 @@ def _event_context(event: TrackedEvent, approved_source_url: str) -> tuple[Froze
     return tuple(FrozenContextField(name=name, value=str(value)) for name, value in values.items())
 
 
+def _edition_limits(
+    decision: ResearchDecision, event: TrackedEvent
+) -> tuple[set[ArtifactReference], bool]:
+    """Find wrong-edition captures and windows that depend on an unapproved race date."""
+    observed = decision.proposed_fields
+    if observed is None:
+        return set(), False
+    race_day = tracked_race_day(event.event_date, observed.event_date)
+    sources: set[ArtifactReference] = set()
+    date_only = False
+    for support in decision.field_support:
+        if support.field is EventUpdateField.EVENT_DATE:
+            if event.event_date and observed.event_date and (
+                event.event_date[:4] != observed.event_date[:4]
+            ):
+                sources.update(support.evidence)
+            continue
+        if support.field not in {
+            EventUpdateField.REGISTRATION_OPEN_AT, EventUpdateField.REGISTRATION_CLOSE_AT
+        }:
+            continue
+        value = getattr(observed, support.field.value)
+        if value and registration_window_is_invalid(value, race_day, event.timezone):
+            sources.update(support.evidence)
+        elif value and event.event_date and race_day != event.event_date:
+            if registration_window_is_invalid(value, event.event_date, event.timezone):
+                date_only = True
+    return sources, date_only
+
+
+def _retain_refresh_support(
+    decision: ResearchDecision,
+    suspect_sources: set[ArtifactReference],
+    pending_changes: dict[EventUpdateField, set[str | None] | None],
+    qualified: frozenset[ArtifactReference],
+    *,
+    date_only: bool,
+) -> ResearchDecision:
+    """Keep only independently supported fields and their actual citations."""
+    observed = decision.proposed_fields
+    if observed is None or not (suspect_sources or pending_changes or date_only):
+        return decision
+    support = []
+    for item in decision.field_support:
+        if date_only and item.field is not EventUpdateField.EVENT_DATE:
+            continue
+        refs = tuple(ref for ref in item.evidence if ref not in suspect_sources)
+        if item.field in pending_changes:
+            value = getattr(observed, item.field.value)
+            previous = pending_changes[item.field]
+            if previous is None or previous - {value}:
+                continue
+            refs = tuple(ref for ref in refs if ref in qualified)
+        if refs:
+            support.append(item.model_copy(update={"evidence": refs}))
+    if tuple(support) == decision.field_support:
+        return decision
+    fields = {item.field: getattr(observed, item.field.value) for item in support}
+    if EventUpdateField.REGISTRATION_OPEN_AT not in fields:
+        fields.pop(EventUpdateField.REGISTRATION_OPEN_PRECISION, None)
+        support = [item for item in support if item.field in fields]
+    return decision.model_copy(update={
+        "action": DecisionAction.PROPOSE_UPDATE if support else DecisionAction.INCONCLUSIVE,
+        "summary": (
+            "The cited evidence supports the listed changes."
+            if support else "No reported change has independent supporting evidence."
+        ),
+        "proposed_fields": _normalized_proposed_changes(fields) if support else None,
+        "field_support": tuple(support),
+        "evidence": list(dict.fromkeys(ref for item in support for ref in item.evidence)),
+    })
+
+
+def _merge_status_evidence(
+    window: ResearchDecision,
+    assessment: AssessmentRunResult,
+    event: TrackedEvent,
+    pending: dict[EventUpdateField, set[str | None] | None],
+    suspect_sources: set[ArtifactReference],
+    qualified: frozenset[ArtifactReference],
+) -> ResearchDecision:
+    """Keep earlier facts and their citations unless reassessment disputes them."""
+    latest = assessment.decision
+    if latest is None:
+        return window
+    invalid, date_only = _edition_limits(latest, event)
+    invalid.update(suspect_sources | assessment.suspect_sources)
+    invalid.update(ref for ref in latest.evidence if ref not in qualified)
+    invalid.update(
+        item.evidence for item in latest.applicability
+        if AssessmentVerdict.REJECTED in (
+            item.event_identity, item.event_edition, item.distance_category,
+        )
+    )
+    window = _retain_refresh_support(window, invalid, {}, qualified, date_only=False)
+    latest = _retain_refresh_support(latest, invalid, pending, qualified, date_only=date_only)
+    conflicts = tuple(
+        conflict for conflict in (*window.conflicts, *latest.conflicts)
+        if set(conflict.evidence).issubset(qualified - invalid)
+    )
+    disputed = {conflict.field for conflict in conflicts}
+    fields = {}
+    if window.proposed_fields:
+        fields = window.proposed_fields.model_dump(include=window.proposed_fields.changed_fields)
+    if latest.proposed_fields:
+        for item in latest.field_support:
+            if item.field in fields and fields[item.field] != getattr(
+                latest.proposed_fields, item.field.value
+            ):
+                disputed.add(item.field)
+    if EventUpdateField.REGISTRATION_OPEN_AT in disputed:
+        disputed.add(EventUpdateField.REGISTRATION_OPEN_PRECISION)
+
+    status = EventUpdateField.REGISTRATION_STATUS
+    support = [item for item in window.field_support if item.field not in disputed | {status}]
+    if (
+        status not in disputed and latest.proposed_fields
+        and latest.proposed_fields.registration_status not in {None, "unknown"}
+    ):
+        support.extend(item for item in latest.field_support if item.field == status)
+        fields[status] = latest.proposed_fields.registration_status
+    if not support or None in disputed:
+        return ResearchDecision(
+            action=DecisionAction.INCONCLUSIVE, summary="No verified registration change remains.",
+        )
+    if support == list(window.field_support) and not conflicts:
+        return window
+
+    # Field supports already passed the per-assessment applicability gate. Combine
+    # their field lists when both rounds cite the same immutable page.
+    applicable = {}
+    for item in (*window.applicability, *latest.applicability):
+        applicable.setdefault(item.evidence, item)
+        cited = tuple(fact.field for fact in support if item.evidence in fact.evidence)
+        if cited and all(verdict is AssessmentVerdict.CONFIRMED for verdict in (
+            item.event_identity, item.event_edition, item.distance_category,
+        )):
+            applicable[item.evidence] = item.model_copy(update={"applicable_fields": cited})
+    proposed = {item.field: fields[item.field] for item in support}
+    return window.model_copy(update={
+        "action": DecisionAction.PROPOSE_UPDATE,
+        "proposed_fields": _normalized_proposed_changes(proposed),
+        "field_support": tuple(support),
+        "applicability": tuple(applicable.values()),
+        "conflicts": conflicts,
+        "evidence": list(dict.fromkeys(ref for item in support for ref in item.evidence)),
+        "confidence": min(window.confidence, latest.confidence),
+        "summary": "The captured sources support the listed registration changes.",
+    })
+
+
+def _needs_followup(
+    gap: EvidenceGap, decision: ResearchDecision, current_fields: dict[str, object]
+) -> bool:
+    observed = decision.proposed_fields
+    if observed is None or gap.purpose in {
+        EvidenceRequestPurpose.EVENT_IDENTITY,
+        EvidenceRequestPurpose.EVENT_EDITION,
+        EvidenceRequestPurpose.DISTANCE_CATEGORY,
+    }:
+        return True
+
+    changed = _changed_supported_fields(decision, current_fields)
+    if gap.purpose is EvidenceRequestPurpose.CONFLICT_RESOLUTION:
+        # A scoped conflict already passed the schema's disjoint-field check.
+        return not changed or not decision.conflicts
+    if (
+        gap.purpose is EvidenceRequestPurpose.REGISTRATION_URL
+        and observed.registration_status in {"closed", "sold_out"}
+        and "registration_url" not in changed
+    ):
+        return False
+    if gap.purpose is EvidenceRequestPurpose.REGISTRATION_TIMING:
+        return not changed or bool(
+            changed.keys()
+            & {"registration_open_at", "registration_open_precision", "registration_close_at"}
+        )
+    return not changed or gap.purpose.value in changed
+
+
 def _targeted_refresh_query(
     event: TrackedEvent,
     approved_source_url: str,
-    request: EvidenceRequest,
+    request: EvidenceGap,
 ) -> str:
     year = event.event_date[:4] if event.event_date else "current"
     distances = " ".join(event.distances).replace("_", " ")
-    requested_query = " ".join(request.query.split())[:180]
-    gap = " ".join(request.gap.split())[:160]
+    gap = " ".join(request.description.split())[:300]
     query = (
         f'site:{source_domain(approved_source_url)} "{event.name}" {year} {distances} '
-        f"{request.purpose.value} {requested_query} {gap}"
+        f"{request.purpose.value} {gap}"
     )
     return query[:500]
-
-
-def _normalize_refresh_query(query: str) -> str:
-    return " ".join(query.casefold().split())
 
 
 def _refresh_candidate_urls(
@@ -1383,10 +1952,12 @@ def _refresh_candidate_urls(
     for candidate in candidates:
         if not _same_source_domain(candidate.source_url, approved_source_url):
             continue
+        # A scout date selects an edition for capture. Only captured evidence can
+        # establish or correct the day within that edition.
         if (
             event.event_date is not None
             and candidate.event_date is not None
-            and candidate.event_date != event.event_date
+            and candidate.event_date[:4] != event.event_date[:4]
         ):
             continue
         if conflicts_with_event_identity(
@@ -1408,7 +1979,7 @@ def _refresh_candidate_urls(
 def _refresh_link_candidate_urls(
     captures: tuple[CapturedPage, ...],
     *,
-    request: EvidenceRequest,
+    request: EvidenceGap,
     event: TrackedEvent,
     approved_source_url: str,
     captured_final_urls: frozenset[str],
@@ -1430,7 +2001,14 @@ def _refresh_link_candidate_urls(
                 continue
             if conflicts_with_event_identity(link.url, link.text, event.distances):
                 continue
-            score = sum(weight for term, weight in weights.items() if term in tokens)
+            if request.purpose is EvidenceRequestPurpose.EVENT_EDITION and event.event_date:
+                # A generic link from the wrong edition cannot resolve a year mismatch.
+                # With no link naming the requested year, use the targeted scout.
+                if event.event_date[:4] not in tokens:
+                    continue
+                score = 100
+            else:
+                score = sum(weight for term, weight in weights.items() if term in tokens)
             if score <= 0:
                 continue
             path = urlparse(link.url).path.casefold()
@@ -1491,13 +2069,25 @@ def _matches_tracked_event_identity(
 
 
 def _conflicts_with_tracked_event(snapshot: PageSnapshot, event: TrackedEvent) -> bool:
-    return bool(
-        event_identity_tokens(snapshot.final_url, "") & _ALTERNATIVE_ENTRY_LINK_TERMS
-    ) or conflicts_with_event_identity(
-        snapshot.final_url,
-        f"{snapshot.title or ''} {_snapshot_primary_text(snapshot)[:2_000]}",
-        event.distances,
-    )
+    # The assessor checks the meaning of the cited passage. Only page identity
+    # labels can independently disqualify an entire captured page.
+    url = snapshot.final_url
+    labels = f"{snapshot.title or ''} {snapshot.heading or ''}"
+    if event_identity_tokens(url, "") & _ALTERNATIVE_ENTRY_LINK_TERMS:
+        return True
+    if conflicts_with_event_identity(url, labels, event.distances):
+        return True
+    # A generic H1 gives no distance. A title can name the organizer, so
+    # corroborate its distance independently with the URL.
+    declared = {
+        distance for distance in DISTANCE_LABELS
+        if matches_distance_url("", snapshot.heading or "", (distance,))
+    } or {
+        distance for distance in DISTANCE_LABELS
+        if matches_distance_url("", snapshot.title or "", (distance,))
+        and matches_distance_url(url, "", (distance,))
+    }
+    return bool(event.distances and declared and declared.isdisjoint(event.distances))
 
 
 def _snapshot_primary_text(snapshot: PageSnapshot) -> str:
@@ -1628,6 +2218,7 @@ def _field_support_evidence_lines(decision: ResearchDecision) -> tuple[str, ...]
             f"{reference.artifact_name}#{reference.content_hash[:12]}"
             for reference in support.evidence
         )
+        + (f" | {_single_line(support.quote, 500)}" if support.quote else "")
         for support in decision.field_support
     )
 
@@ -1641,6 +2232,7 @@ def _conflict_evidence_lines(decision: ResearchDecision) -> tuple[str, ...]:
             for reference in conflict.evidence
         )
         + f" | {_single_line(conflict.summary, 300)}"
+        + "".join(f" | {_single_line(quote, 180)}" for quote in conflict.quotes or ())
         for conflict in decision.conflicts
     )
 
