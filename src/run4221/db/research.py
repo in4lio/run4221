@@ -6,7 +6,7 @@ from itertools import chain
 from typing import Literal
 
 from sqlalchemy import Text, cast, func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from run4221.db import models
 from run4221.db.bootstrap import ensure_database_schema
@@ -61,6 +61,7 @@ def list_due_sources(
     *,
     due_before: datetime,
     limit: int,
+    event_public_id: str | None = None,
     database_url: str | None = None,
 ) -> tuple[ResearchSourceRecord, ...]:
     """Return bounded active sources without exposing general event mutation."""
@@ -70,7 +71,7 @@ def list_due_sources(
 
     ensure_database_schema(database_url)
     with session_scope(database_url) as session:
-        sources = session.scalars(
+        query = (
             select(models.EventSource)
             .join(models.Event, models.Event.id == models.EventSource.event_id)
             .where(
@@ -82,7 +83,21 @@ def list_due_sources(
                     models.EventSource.last_checked_at <= due_before,
                 ),
             )
-            .order_by(
+        )
+        if event_public_id is not None:
+            # A scoped cycle checks one event once per window, even if it has
+            # multiple sources or the worker restarts between cycles.
+            previous = aliased(models.EventSource)
+            recently_checked = select(previous.id).where(
+                previous.event_id == models.Event.id,
+                previous.last_checked_at > due_before,
+            ).exists()
+            query = query.where(
+                models.Event.public_id == event_public_id, ~recently_checked,
+            ).order_by(models.EventSource.source_type != "registration_page")
+            limit = 1
+        sources = session.scalars(
+            query.order_by(
                 models.EventSource.last_checked_at.is_not(None),
                 models.EventSource.last_checked_at,
                 models.EventSource.priority,

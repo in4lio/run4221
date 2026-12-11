@@ -70,6 +70,7 @@ def add_source(
     tmp_path: Path,
     *,
     public_id: str = "test.42",
+    distance: str = "marathon",
     registration_url: str | None = None,
 ) -> str:
     event = add_event(
@@ -80,7 +81,7 @@ def add_source(
             country="Germany",
             timezone="Europe/Berlin",
             event_date="2027-05-01",
-            distances=("marathon",),
+            distances=(distance,),
             regions=("global", "eu", "de"),
             official_url=f"https://official.example/{public_id}",
             registration_url=registration_url,
@@ -293,6 +294,31 @@ def test_cycle_claims_before_failure_continues_and_restart_does_not_readmit(tmp_
     one_shot = asyncio.run(restarted.run_event(first_event))
     assert one_shot.failed is False
     assert restarted_factory.calls == [("refresh", first_event)]
+
+
+def test_scoped_schedule_checks_one_event_once_per_day_across_restarts(tmp_path: Path) -> None:
+    url = initialize(tmp_path)
+    other = add_source(tmp_path, public_id="city.42")
+    target = add_source(tmp_path, public_id="city.21", distance="half_marathon",
+                        registration_url="https://entry.example/half")
+    factory = Factory(tmp_path)
+    app = worker(tmp_path, factory, schedule_event_id=target)
+    app.initialize_health()
+    due = list_due_sources(due_before=NOW, limit=5, event_public_id=target, database_url=url)
+    assert [s.url for s in due] == ["https://entry.example/half"]
+    assert asyncio.run(app.run_cycle()).attempted == 1
+
+    restarted = worker(tmp_path, factory, schedule_event_id=target)
+    restarted.now = lambda: NOW + timedelta(hours=23, minutes=59)
+    assert asyncio.run(restarted.run_cycle()).attempted == 0
+    restarted.now = lambda: NOW + timedelta(days=1)
+    assert asyncio.run(restarted.run_cycle()).attempted == 1
+    assert factory.calls == [("refresh", target), ("refresh", target)]
+    assert not list_due_sources(due_before=NOW, limit=1, event_public_id="missing.21",
+                                database_url=url)
+
+    asyncio.run(restarted.run_event(other))
+    assert factory.calls[-1] == ("refresh", other)
 
 
 def test_loop_survives_job_failure_and_runs_next_cycle(tmp_path: Path) -> None:

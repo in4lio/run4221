@@ -155,6 +155,7 @@ class ResearcherWorker:
             list_due_sources,
             due_before=now - DAILY_WINDOW,
             limit=self.settings.max_events_per_cycle,
+            event_public_id=self.settings.schedule_event_id,
             database_url=self.settings.database_url,
         )
         attempted = failed = 0
