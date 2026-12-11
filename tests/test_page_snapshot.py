@@ -68,7 +68,8 @@ def test_fetch_page_snapshot_extracts_text_title_links_and_hash() -> None:
         <html>
           <head><title>Zurich Marathon 2027 | Registration</title></head>
           <body>
-            <h1>Zurich Marathon</h1>
+            <nav><h1>Other events</h1></nav>
+            <h1>Zurich <span>Marathon</span></h1>
             <p>Race day is April 18, 2027.</p>
             <a href="/register">Register now</a>
             <script>hidden()</script>
@@ -97,6 +98,7 @@ def test_fetch_page_snapshot_extracts_text_title_links_and_hash() -> None:
     assert snapshot.final_url == "https://example.com/event"
     assert snapshot.status_code == 200
     assert snapshot.title == "Zurich Marathon 2027 | Registration"
+    assert snapshot.heading == "Zurich Marathon"
     assert "Zurich Marathon Race day is April 18, 2027." in snapshot.normalized_text
     assert "hidden()" not in snapshot.normalized_text
     assert len(snapshot.text_hash) == 64

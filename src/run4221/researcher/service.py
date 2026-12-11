@@ -17,10 +17,11 @@ from run4221.db.research import (
     admit_proposed_update,
     normalize_url,
 )
-from run4221.events import TrackedEvent
+from run4221.events import DISTANCE_LABELS, TrackedEvent
 from run4221.ingestion.event_identity import (
     conflicts_with_event_identity,
     event_identity_tokens,
+    matches_distance_url,
 )
 from run4221.ingestion.page_snapshot import (
     PageFetchError,
@@ -2049,13 +2050,22 @@ def _matches_tracked_event_identity(
 
 
 def _conflicts_with_tracked_event(snapshot: PageSnapshot, event: TrackedEvent) -> bool:
-    return bool(
-        event_identity_tokens(snapshot.final_url, "") & _ALTERNATIVE_ENTRY_LINK_TERMS
-    ) or conflicts_with_event_identity(
-        snapshot.final_url,
-        f"{snapshot.title or ''} {_snapshot_primary_text(snapshot)[:2_000]}",
-        event.distances,
-    )
+    # The assessor checks the meaning of the cited passage. Only page identity
+    # labels can independently disqualify an entire captured page.
+    url = snapshot.final_url
+    labels = f"{snapshot.title or ''} {snapshot.heading or ''}"
+    if event_identity_tokens(url, "") & _ALTERNATIVE_ENTRY_LINK_TERMS:
+        return True
+    if conflicts_with_event_identity(url, labels, event.distances):
+        return True
+    # A title can include the organizer's name. Without an H1, corroborate
+    # the distance in the title with the URL before treating it as the page's race.
+    declared = {
+        distance for distance in DISTANCE_LABELS
+        if matches_distance_url("", snapshot.heading or snapshot.title or "", (distance,))
+        and (snapshot.heading or matches_distance_url(url, "", (distance,)))
+    }
+    return bool(event.distances and declared and declared.isdisjoint(event.distances))
 
 
 def _snapshot_primary_text(snapshot: PageSnapshot) -> str:

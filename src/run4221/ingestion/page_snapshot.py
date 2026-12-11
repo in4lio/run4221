@@ -71,6 +71,7 @@ class PageSnapshot:
     chrome_text: str = ""
     # Host-side page budget includes the root and failed enrichment fetches.
     pages_attempted: int = 1
+    heading: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -80,6 +81,7 @@ class PageSnapshot:
             "status_code": self.status_code,
             "content_type": self.content_type,
             "title": self.title,
+            "heading": self.heading,
             "normalized_text": self.normalized_text,
             "primary_text": self.primary_text,
             "chrome_text": self.chrome_text,
@@ -335,7 +337,7 @@ async def fetch_page_snapshot(
     except (httpx.HTTPError, ValueError) as error:
         raise PageFetchError(f"Could not fetch {url}: {error}") from error
 
-    title, normalized_text, primary_text, chrome_text, links = extract_response_content(
+    title, normalized_text, primary_text, chrome_text, links, heading = _extract_response_content(
         response.text,
         str(response.url),
     )
@@ -347,6 +349,7 @@ async def fetch_page_snapshot(
         status_code=response.status_code,
         content_type=response.headers.get("content-type"),
         title=title,
+        heading=heading,
         normalized_text=stored_text,
         text_hash=hash_text(stored_text),
         links=links,
@@ -417,6 +420,13 @@ def extract_response_content(
     content: str,
     base_url: str,
 ) -> tuple[str | None, str, str, str, tuple[PageLink, ...]]:
+    return _extract_response_content(content, base_url)[:5]
+
+
+def _extract_response_content(
+    content: str,
+    base_url: str,
+) -> tuple[str | None, str, str, str, tuple[PageLink, ...], str | None]:
     parser = SnapshotHTMLParser(base_url)
     parser.feed(content)
     parser.close()
@@ -433,11 +443,8 @@ def extract_response_content(
     primary_text = normalize_text(" ".join(primary_parts))
     chrome_text = normalize_text(" ".join(parser.chrome_parts))
     links = select_snapshot_links(PageLink(url=url, text=text) for url, text in parser.links if url)
-    if body_text:
-        return title, body_text, primary_text, chrome_text, links
-
-    plain_text = normalize_text(content)
-    return title, plain_text, primary_text, chrome_text, links
+    heading = normalize_text(" ".join(parser.heading_parts))[:500] or None
+    return title, body_text or normalize_text(content), primary_text, chrome_text, links, heading
 
 
 def same_domain_candidate_urls(snapshot: PageSnapshot, limit: int) -> tuple[str, ...]:
@@ -510,6 +517,7 @@ def merge_page_snapshots(
         status_code=root_snapshot.status_code,
         content_type=root_snapshot.content_type,
         title=root_snapshot.title,
+        heading=root_snapshot.heading,
         normalized_text=normalized_text,
         text_hash=hash_text(normalized_text),
         links=select_snapshot_links(combined_links),
@@ -581,6 +589,8 @@ class SnapshotHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.title_parts: list[str] = []
+        self.heading_parts: list[str] = []
+        self._heading_level = 0
         self.text_parts: list[str] = []
         self.primary_parts: list[str] = []
         self.chrome_parts: list[str] = []
@@ -622,6 +632,8 @@ class SnapshotHTMLParser(HTMLParser):
             self._open_elements.append(
                 (normalized_tag, is_strong, is_chrome, is_body, is_skipped, is_title)
             )
+            if normalized_tag == "h1" and not self._chrome_depth and not self.heading_parts:
+                self._heading_level = len(self._open_elements)
         if normalized_tag == "a":
             href = attributes.get("href")
             if href:
@@ -644,6 +656,8 @@ class SnapshotHTMLParser(HTMLParser):
                 closed_elements = self._open_elements[index:]
                 del self._open_elements[index:]
                 break
+        if self._heading_level > len(self._open_elements):
+            self._heading_level = 0
         if closed_elements:
             for _, is_strong, is_chrome, is_body, is_skipped, is_title in closed_elements:
                 self._strong_depth -= int(is_strong)
@@ -662,6 +676,8 @@ class SnapshotHTMLParser(HTMLParser):
 
         if self._title_depth:
             self.title_parts.append(data)
+        if self._heading_level and not self._chrome_depth:
+            self.heading_parts.append(data)
 
         self.text_parts.append(data)
         if self._chrome_depth:

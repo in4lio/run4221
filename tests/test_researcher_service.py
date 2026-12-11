@@ -568,6 +568,46 @@ def test_refresh_rejects_initial_child_event_as_update_support(tmp_path: Path) -
     assert count_proposed_event_updates(database_url=url) == 0
 
 
+@pytest.mark.parametrize(
+    ("distance", "heading", "body", "accepted"),
+    (
+        ("half_marathon", "River Half Marathon", "The venue is at full capacity.", True),
+        ("marathon", "River Marathon", "Spectators can bring their children.", True),
+        ("half_marathon", "", "Enter the half marathon here.", True),
+        ("half_marathon", "River Marathon", "Register for the race.", False),
+        ("marathon", "River Half Marathon", "Register for the race.", False),
+        ("marathon", "River Junior Run", "Register for the race.", False),
+    ),
+)
+def test_refresh_validates_the_page_identity_before_queueing(
+    tmp_path: Path, distance: str, heading: str, body: str, accepted: bool,
+) -> None:
+    url = database_url(tmp_path)
+    source = tracked_source(url, replace(
+        event_payload(), name="River Run", distances=(distance,),
+        public_id="river.21" if distance == "half_marathon" else "river.42",
+        official_url="https://river.example/entries",
+    ))
+    statement = "Standard registration is open."
+    fetch = FixtureFetcher({source.url: (
+        f"<title>Entries | River Marathon Series</title><main><h1>{heading}</h1>"
+        f"<p>{body}</p><p>{statement}</p></main>"
+    )})
+    agent = FakeAgent(assessments=(lambda request: supported_update(
+        request, quotes={"registration_status": statement},
+    ),))
+    result = asyncio.run(service(tmp_path, url=url, agent=agent, fetch=fetch).refresh(source))
+    rows = list_proposed_event_updates(database_url=url)
+    if accepted:
+        assert result.status.outcome == "proposal_created"
+        assert [(row.status, row.proposed_fields) for row in rows] == [
+            ("pending", {"registration_status": "open"}),
+        ]
+    else:
+        assert result.status.validation_reason == "unqualified_support_capture"
+        assert not rows
+
+
 def test_refresh_rejects_initial_prior_edition_as_no_change_support(tmp_path: Path) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)
