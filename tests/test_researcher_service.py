@@ -102,7 +102,7 @@ def snapshot(
 
 
 def metadata() -> AgentRunMetadata:
-    return AgentRunMetadata(model="gpt-5.6-luna", prompt_reference="research_agent:v1")
+    return AgentRunMetadata(model="gpt-6.1-terra", prompt_reference="research_agent:v1")
 
 
 class FakeAgent:
@@ -457,6 +457,38 @@ def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_pat
     assert find_event(source.event.id, db) == source.event
 
 
+@pytest.mark.parametrize("intake_field", ["registration_open_at", "event_date"])
+def test_status_scan_scopes_intake_edition_mismatch(tmp_path, intake_field):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    notice = "Standard entries for the 2027 edition are sold out."
+    later = "The next race is on 2028-01-15."
+    def intake(request):
+        return supported_update(request, proposed_fields={intake_field: "2028-01-15"},
+                                quotes={intake_field: later})
+
+    def verdict(request):
+        return supported_update(request, proposed_fields={"registration_status": "sold_out"},
+                                quotes={"registration_status": notice})
+
+    agent = FakeAgent(assessments=[intake, verdict], candidates=[])
+    async def fetch(url):
+        return snapshot(url, primary_text=f"{notice} {later}")
+    worker = service(tmp_path, url=db, agent=agent, fetch=fetch,
+                     budget=ResearchBudget(max_web_searches_per_job=1))
+    worker.status_only = True
+    result = asyncio.run(worker.refresh(source))
+    assert agent.scout_calls[0].handoff.verified_facts == ()
+    rows = list_proposed_event_updates(database_url=db)
+    if intake_field == "registration_open_at":
+        assert agent.call_order == ["assess", "scout", "assess"]
+        assert [(row.status, row.proposed_fields) for row in rows] == [
+            ("pending", {"registration_status": "sold_out"}),
+        ]
+    else:
+        assert result.status.outcome == "inconclusive" and not rows
+
+
 def test_refresh_discards_unchanged_echoed_fields_and_their_support(tmp_path: Path) -> None:
     url = database_url(tmp_path)
     source = tracked_source(url)
@@ -606,6 +638,35 @@ def test_refresh_validates_the_page_identity_before_queueing(
     else:
         assert result.status.validation_reason == "unqualified_support_capture"
         assert not rows
+
+
+def test_refresh_rejects_sibling_marathon_with_generic_heading(tmp_path):
+    db = database_url(tmp_path)
+    source = tracked_source(db, replace(
+        event_payload(), name="River City Half Marathon", public_id="river.21",
+        distances=("half_marathon",), official_url="https://river.example/2027/overview",
+    ))
+    wrong = "https://river.example/2027/marathon/registration"
+    notice = "Standard entries are open."
+    fetch = FixtureFetcher({
+        source.url: "<title>River City Half Marathon 2027</title>"
+                    "<main><h1>River City Half Marathon</h1><p>Details to follow.</p></main>",
+        wrong: f"<title>River City Marathon 2027</title><main><h1>Registration</h1>"
+               f"<p>River City Marathon 2027: 42 km.</p><p>{notice}</p></main>",
+    })
+    agent = FakeAgent(
+        candidates=[ResearchCandidate(
+            source_url=wrong, title="River City Marathon", snippet=notice,
+        )],
+        assessments=[refresh_request(), lambda request: supported_update(
+            request, evidence_indexes=(1,), quotes={"registration_status": notice},
+        )],
+    )
+    result = asyncio.run(service(tmp_path, url=db, agent=agent, fetch=fetch).refresh(source))
+    assert (wrong, None) in fetch.calls
+    assert result.status.outcome == "inconclusive" and not list_proposed_event_updates(
+        database_url=db,
+    )
 
 
 def test_refresh_rejects_initial_prior_edition_as_no_change_support(tmp_path: Path) -> None:
@@ -2503,7 +2564,7 @@ def test_ae1_profile_grounded_event_page_yields_cited_draft(tmp_path: Path) -> N
         "Registration",
     )
     # One merged enriched capture, assessed once, with zero locating searches.
-    assert enriched_calls == [(OFFICIAL_URL, 3)]
+    assert enriched_calls == [(OFFICIAL_URL, 2)]
     assert agent.scout_calls == []
     assert len(agent.assessment_calls) == 1
     assert agent.assessment_calls[0].mode == "profile"
@@ -2635,14 +2696,14 @@ def test_profile_enrichment_sub_fetches_stay_inside_static_page_budget(
     )
 
     assert result.status.outcome == "profile_completed"
-    # The root fetch plus at most one linked sub-fetch: two static pages total.
-    assert enriched_calls == [(OFFICIAL_URL, 1)]
+    # Reserve the second page for a possible official-page lookup.
+    assert enriched_calls == [(OFFICIAL_URL, 0)]
 
 
-@pytest.mark.parametrize("exhaust_first_capture", (False, True))
+@pytest.mark.parametrize("article_has_entry_link", (False, True))
 def test_profile_non_event_page_locates_official_page_with_one_search(
     tmp_path: Path,
-    exhaust_first_capture: bool,
+    article_has_entry_link: bool,
 ) -> None:
     url = database_url(tmp_path)
     approved = add_event(event_payload(), database_url=url)
@@ -2652,7 +2713,7 @@ def test_profile_non_event_page_locates_official_page_with_one_search(
         "<main><p>Baden Marathon 2027 in Karlsruhe, Germany. Standard marathon, "
         f"19 September 2027. Official site: <a href='{OFFICIAL_URL}'>Official site</a>.</p>"
     )
-    if exhaust_first_capture:
+    if article_has_entry_link:
         article += "<a href='/entry'>Entry information</a>"
     pages = {
         PROFILE_URL: article + "</main>",
@@ -2724,13 +2785,6 @@ def test_profile_non_event_page_locates_official_page_with_one_search(
     assert count_event_suggestions(database_url=url) == 0
     assert count_proposed_event_updates(database_url=url) == 0
     assert find_event(approved.id, url) == approved
-    if exhaust_first_capture:
-        assert result.status.status == "capped"
-        assert result.status.outcome == "inconclusive"
-        assert result.draft is None
-        assert requested == [PROFILE_URL, "https://news.example/entry"]
-        assert len(runner.calls) == 1
-        return
     assert requested == [PROFILE_URL, OFFICIAL_URL]
     assert result.status.outcome == "profile_completed" and result.located
     assert result.draft.source_url == OFFICIAL_URL
@@ -2946,7 +3000,7 @@ def test_profile_locate_capture_shares_the_static_page_budget(tmp_path: Path) ->
     assert result.status.outcome == "profile_completed"
     # The locate capture only gets the linked-page allowance the first
     # enriched capture left unspent.
-    assert enriched_calls == [(PROFILE_URL, 2), (OFFICIAL_URL, 1)]
+    assert enriched_calls == [(PROFILE_URL, 1), (OFFICIAL_URL, 1)]
 
 
 def test_profile_locate_accepts_candidate_linked_from_first_capture(tmp_path: Path) -> None:

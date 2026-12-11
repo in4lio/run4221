@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field
 
+from run4221.researcher.date_evidence import deadline_editions, has_closing_bound
 from run4221.researcher.schemas import (
     EvidenceKey,
     EvidenceText,
@@ -32,7 +32,9 @@ For a direct statement return its status and a short verbatim quote. A separate 
 after a sellout means sold_out. A waiting list that is itself the standard route means waitlist.
 For closure inferred from dates use entry_deadline, never direct closed. Quote the passage with
 the end of the last standard public application window and copy the closing day, month and year
-into deadline_text exactly as printed. Use null for deadline_text on direct statements.
+into deadline_text exactly as printed. Include the edition label in the same quoted statement
+unless the tracked record already confirms this closing date. Use null for deadline_text on
+direct statements. A future deadline can accompany an explicit statement that entries are open.
 A planned or superseded deadline alone cannot establish closure."""
 
 
@@ -76,6 +78,7 @@ def resolve_registration_status(
         return abstain("Current standard-entry evidence conflicts.")
     context = {item.name: item.value for item in request.context}
     supported = {}
+    invalid_deadline = False
     for fact in check.facts:
         if not (fact.same_event and fact.same_edition and fact.same_distance
                 and fact.standard_public_route):
@@ -91,22 +94,31 @@ def resolve_registration_status(
             # Use an unambiguous end-of-window phrase and a complete calendar date.
             # A clipped quote ending at the opening date cannot prove the deadline.
             literal = fact.deadline_text or ""
-            bound = r"\b(?:to|until|through|closes? on|ends? on)\s+" + re.escape(literal)
-            if not literal or not re.search(bound + r"(?!\w)", fact.quote, re.IGNORECASE):
-                raise StatusEvidenceError("unverified_status_deadline")
+            if not has_closing_bound(fact.quote, literal):
+                invalid_deadline = True
+                continue
             close = _closing_day(literal)
             try:
-                local_day = page.fetched_at.astimezone(ZoneInfo(context["timezone"])).date()
+                timezone = ZoneInfo(context["timezone"])
+                local_day = page.fetched_at.astimezone(timezone).date()
                 race_day = date.fromisoformat(context["event_date"])
             except (KeyError, ValueError, ZoneInfoNotFoundError):
-                return abstain("The event date or local time zone is unknown.")
+                continue
             if close is None or not close < local_day <= race_day:
-                return abstain("Closure is unconfirmed at the local capture date.")
+                continue
+            editions = deadline_editions(fact.quote, literal, context.get("name", ""))
+            if editions:
+                if editions != {str(race_day.year)}:
+                    continue
+            elif not _matches_approved_deadline(
+                context.get("registration_close_at"), close, timezone,
+            ):
+                continue
             status = "closed"
-        elif fact.deadline_text is not None:
-            raise StatusEvidenceError("unexpected_status_deadline")
         supported.setdefault(status, (page.reference, fact.quote))
 
+    if not supported and invalid_deadline:
+        raise StatusEvidenceError("unverified_status_deadline")
     if len(supported) != 1:
         return abstain("No single standard-entry status is supported.")
     status, (reference, quote) = next(iter(supported.items()))
@@ -121,3 +133,15 @@ def resolve_registration_status(
         "field_support": [{"field": "registration_status", "quote": quote,
                            "evidence": [reference]}],
     })
+
+
+def _matches_approved_deadline(value: str | None, close: date, timezone: ZoneInfo) -> bool:
+    if not value:
+        return False
+    try:
+        approved = datetime.fromisoformat(value)
+        if approved.tzinfo is not None:
+            approved = approved.astimezone(timezone)
+        return approved.date() == close
+    except (ValueError, OverflowError):
+        return False

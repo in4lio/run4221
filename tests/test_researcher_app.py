@@ -150,7 +150,7 @@ def test_check_config_validates_without_constructing_agent(tmp_path: Path) -> No
     checked = check_config(config)
 
     assert checked.prompt.prompt_key == "research_agent"
-    assert checked.model == "gpt-5.6-luna"
+    assert checked.model == "gpt-6.1-terra"
     assert checked.budget.max_agent_turns_per_job == 6
 
 

@@ -496,18 +496,33 @@ class ResearcherService:
                 purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
                 description="Is standard public entry available for this edition and distance?",
             )
-            suspect_sources.update(intake.suspect_sources)
+            handoff_suspects = set(intake.suspect_sources)
             if intake.decision:
                 invalid, _ = _edition_limits(intake.decision, frozen_event)
-                suspect_sources.update(invalid)
-                suspect_sources.update(
-                    item.evidence for item in intake.decision.applicability
+                handoff_suspects.update(invalid)
+                rejected = [
+                    item for item in intake.decision.applicability
                     if AssessmentVerdict.REJECTED in (
                         item.event_identity, item.event_edition, item.distance_category,
                     )
+                ]
+                handoff_suspects.update(item.evidence for item in rejected)
+                # Intake dates can concern another entry phase on the same page.
+                # Carry only a status-specific rejection or a race-edition mismatch
+                # into the independent status assessment.
+                suspect_sources.update(
+                    item.evidence for item in rejected
+                    if EventUpdateField.REGISTRATION_STATUS in item.applicable_fields
                 )
+                observed = intake.decision.proposed_fields
+                race_date = (observed.event_date if observed else None) or (
+                    intake.withheld_values.get(EventUpdateField.EVENT_DATE)
+                )
+                if (race_date and frozen_event.event_date
+                        and race_date[:4] != frozen_event.event_date[:4]):
+                    suspect_sources.update(handoff_suspects)
             handoff = self._status_handoff(
-                gap, intake, captured, frozen_event, source.url, suspect_sources,
+                gap, intake, captured, frozen_event, source.url, handoff_suspects,
             )
             try:
                 await extend_evidence(gap, needs_targeted_search=True, handoff=handoff)
@@ -965,7 +980,8 @@ class ResearcherService:
     async def _profile_started(self, run_id: str, url: str) -> ProfileJobResult:
         # The root fetch plus every enrichment sub-fetch of BOTH captures must
         # stay inside the static-page budget for the whole job.
-        first_linked_pages = max(0, self.budget.max_static_pages_per_job - 1)
+        locate_reserve = int(self.budget.max_web_searches_per_job > 0)
+        first_linked_pages = max(0, self.budget.max_static_pages_per_job - 1 - locate_reserve)
         try:
             captured = await self._capture_enriched(
                 run_id,
@@ -2058,12 +2074,15 @@ def _conflicts_with_tracked_event(snapshot: PageSnapshot, event: TrackedEvent) -
         return True
     if conflicts_with_event_identity(url, labels, event.distances):
         return True
-    # A title can include the organizer's name. Without an H1, corroborate
-    # the distance in the title with the URL before treating it as the page's race.
+    # A generic H1 gives no distance. A title can name the organizer, so
+    # corroborate its distance independently with the URL.
     declared = {
         distance for distance in DISTANCE_LABELS
-        if matches_distance_url("", snapshot.heading or snapshot.title or "", (distance,))
-        and (snapshot.heading or matches_distance_url(url, "", (distance,)))
+        if matches_distance_url("", snapshot.heading or "", (distance,))
+    } or {
+        distance for distance in DISTANCE_LABELS
+        if matches_distance_url("", snapshot.title or "", (distance,))
+        and matches_distance_url(url, "", (distance,))
     }
     return bool(event.distances and declared and declared.isdisjoint(event.distances))
 

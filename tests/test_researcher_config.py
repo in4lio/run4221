@@ -28,7 +28,7 @@ def database_url(tmp_path: Path) -> str:
 def test_researcher_settings_have_safe_independent_defaults() -> None:
     settings = ResearcherSettings(_env_file=None, openai_api_key="test-api-key")
 
-    assert settings.model == "gpt-5.6-luna"
+    assert settings.model == "gpt-6.1-terra"
     assert settings.schedule_enabled is False
     assert settings.rendering_enabled is False
     assert settings.max_output_tokens_per_job == 2_000

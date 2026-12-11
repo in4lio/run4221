@@ -540,7 +540,7 @@ def test_scout_uses_luna_web_search_and_explicit_provider_limits() -> None:
 
     assert result.state is AgentRunState.SUCCEEDED
     assert result.candidates == (candidate(),)
-    assert result.metadata.model == DEFAULT_RESEARCH_MODEL == "gpt-5.6-luna"
+    assert result.metadata.model == DEFAULT_RESEARCH_MODEL == "gpt-6.1-terra"
     assert result.metadata.response_ids == ("resp_test",)
     assert result.metadata.output_tokens == 32
     assert result.metadata.web_search_calls == 1

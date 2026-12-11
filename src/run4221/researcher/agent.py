@@ -33,6 +33,7 @@ from run4221.researcher.budget import (
     JobBudgetTracker,
     ProviderCallLimits,
 )
+from run4221.researcher.config import DEFAULT_RESEARCH_MODEL
 from run4221.researcher.date_evidence import supports_event_date
 from run4221.researcher.policy import (
     registration_window_is_invalid,
@@ -65,7 +66,6 @@ from run4221.researcher.schemas import (
     validate_http_url,
 )
 
-DEFAULT_RESEARCH_MODEL = "gpt-5.6-luna"
 MAX_CONTEXT_FIELDS = 40
 MAX_SNAPSHOT_TEXT_CHARS = 50_000
 MAX_SCOUT_CANDIDATES = 100

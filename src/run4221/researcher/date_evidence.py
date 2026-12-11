@@ -109,6 +109,28 @@ def _page_identifies_year(title: str, primary: str, year: int) -> bool:
     )
 
 
+def has_closing_bound(quote: str, deadline: str) -> bool:
+    if not deadline:
+        return False
+    # A dash denotes a range only when it follows the opening day.
+    bound = r"(?:\b(?:to|until|through|by|clos(?:e[sd]?) on|end(?:s|ed)? on)\s+|"
+    bound += rf"(?<!\w)(?:{_DATE}|{_DAY})\s*[-–—]\s*)"
+    return bool(re.search(bound + re.escape(deadline) + r"(?!\w)", quote, re.IGNORECASE))
+
+
+def deadline_editions(quote: str, deadline: str, race_name: str) -> set[str]:
+    """Edition labels in the quoted statement containing the closing date."""
+    label = f"(?:{re.escape(race_name)}|{_EDITION})" if race_name else _EDITION
+    pattern = rf"\b(?:(\d{{4}})\s+{label}|{label}\s+(?:of\s+|de\s+)?(\d{{4}}))\b"
+    years = set()
+    for start, end in _statements(quote):
+        statement = quote[start:end]
+        if deadline in statement:
+            label_text = statement.replace(deadline, " ")
+            years.update(a or b for a, b in re.findall(pattern, label_text, re.IGNORECASE))
+    return years
+
+
 def supports_event_date(value: str, quote: str, primary: str, title: str) -> bool:
     try:
         race_date = date.fromisoformat(value)

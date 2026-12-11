@@ -4,7 +4,10 @@ from datetime import UTC, datetime
 import pytest
 
 from run4221.researcher.agent import FrozenContextField, ResearchAgentJob
-from run4221.researcher.registration_status import RegistrationStatusCheck
+from run4221.researcher.registration_status import (
+    RegistrationStatusCheck,
+    resolve_registration_status,
+)
 from run4221.researcher.schemas import ResearchBudget
 from tests.test_researcher_agent import FakeRunner, assessment_request, fake_result
 
@@ -12,7 +15,7 @@ from tests.test_researcher_agent import FakeRunner, assessment_request, fake_res
 def status_fact(**changes):
     return {
         "finding": "entry_deadline", "evidence_key": "E1",
-        "quote": "Applications: October 1, 2026 to November 12, 2026",
+        "quote": "2027 edition applications: October 1, 2026 to November 12, 2026",
         "deadline_text": "November 12, 2026", "same_event": True, "same_edition": True,
         "same_distance": True, "standard_public_route": True, **changes,
     }
@@ -39,8 +42,7 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     runner = FakeRunner(fake_result({"facts": facts, "conflicting_status": conflict,
                                      "confidence": 0.9}))
     job = ResearchAgentJob(instructions="Assess the captures.", prompt_reference="test",
-                           budget=ResearchBudget(), separate_status_check=True, runner=runner,
-                           status_model="gpt-6.1-terra")
+                           budget=ResearchBudget(), separate_status_check=True, runner=runner)
     request = assessment_request()
     page = request.evidence[0].model_copy(update={
         "fetched_at": datetime.fromisoformat(as_of).replace(tzinfo=UTC),
@@ -63,3 +65,52 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
         assert result.decision.field_support[0].evidence == (page.reference,)
     else:
         assert result.decision.action == "inconclusive"
+
+@pytest.mark.parametrize(("window", "day", "approved", "expected"), [
+    ("Applications closed on November 12, 2025.", "November 12, 2025", None, None),
+    ("River Marathon 2026 entries ended on November 12, 2026.", "November 12, 2026",
+     "2026-11-12", None),
+    ("River Marathon 2027 entries: October 1 – November 12, 2025.", "November 12, 2025",
+     None, "closed"),
+    ("Applications closed on November 12, 2026.", "November 12, 2026",
+     "2026-11-11T23:30:00Z", "closed"),
+    ("Applications closed on November 12, 2026.", "November 12, 2026",
+     "2026-11-12T23:30:00Z", None),
+])
+def test_deadline_requires_evidence_linking_it_to_the_tracked_edition(window, day, approved,
+                                                                     expected):
+    decision = resolve_facts([status_fact(quote=window, deadline_text=day)], approved=approved)
+    if expected:
+        assert decision.proposed_fields.registration_status == expected
+    else:
+        assert decision.action == "inconclusive"
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_explicit_open_survives_future_deadline(reverse):
+    facts = [
+        status_fact(quote="Entries are open.", finding="open", deadline_text=None),
+        status_fact(quote="Entries close on January 15, 2027.", deadline_text="January 15, 2027"),
+    ]
+    decision = resolve_facts(facts[::-1] if reverse else facts)
+    assert decision.proposed_fields.registration_status == "open"
+    assert decision.field_support[0].quote == "Entries are open."
+
+
+def resolve_facts(facts, approved=None):
+    request = assessment_request()
+    page = request.evidence[0].model_copy(update={
+        "fetched_at": datetime(2026, 12, 11, tzinfo=UTC),
+        "primary_text": " ".join(fact["quote"] for fact in facts),
+    })
+    context = {"event_date": "2027-09-26", "timezone": "Europe/Berlin", "name": "River Marathon"}
+    if approved:
+        context["registration_close_at"] = approved
+    request = request.model_copy(update={
+        "evidence": (page,),
+        "context": tuple(FrozenContextField(name=k, value=v) for k, v in context.items()),
+    })
+    check = RegistrationStatusCheck.model_validate({
+        "facts": facts, "conflicting_status": False, "confidence": 0.9,
+    })
+    return resolve_registration_status(check, request)
