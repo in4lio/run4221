@@ -39,6 +39,7 @@ from run4221.researcher.agent import (
 from run4221.researcher.artifacts import ResearchArtifactStore
 from run4221.researcher.schemas import (
     ArtifactReference,
+    AssessmentVerdict,
     EventProfileDraft,
     EventUpdateField,
     EvidenceGap,
@@ -457,15 +458,26 @@ def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_pat
     assert find_event(source.event.id, db) == source.event
 
 
-@pytest.mark.parametrize("intake_field", ["registration_open_at", "event_date"])
-def test_status_scan_scopes_intake_edition_mismatch(tmp_path, intake_field):
+@pytest.mark.parametrize(("intake_field", "rejection", "admitted"), [
+    ("registration_open_at", None, True),
+    ("event_date", None, False),
+    ("registration_open_at", "distance_category", False),
+    ("registration_open_at", "event_identity", False),
+    ("registration_open_at", "event_edition", True),
+])
+def test_status_scan_scopes_intake_mismatch(tmp_path, intake_field, rejection, admitted):
     db = database_url(tmp_path)
     source = tracked_source(db)
     notice = "Standard entries for the 2027 edition are sold out."
     later = "The next race is on 2028-01-15."
     def intake(request):
-        return supported_update(request, proposed_fields={intake_field: "2028-01-15"},
-                                quotes={intake_field: later})
+        decision = supported_update(request, proposed_fields={intake_field: "2028-01-15"},
+                                    quotes={intake_field: later})
+        if rejection:
+            [item] = decision.applicability
+            item = item.model_copy(update={rejection: AssessmentVerdict.REJECTED})
+            decision = decision.model_copy(update={"applicability": (item,)})
+        return decision
 
     def verdict(request):
         return supported_update(request, proposed_fields={"registration_status": "sold_out"},
@@ -480,7 +492,7 @@ def test_status_scan_scopes_intake_edition_mismatch(tmp_path, intake_field):
     result = asyncio.run(worker.refresh(source))
     assert agent.scout_calls[0].handoff.verified_facts == ()
     rows = list_proposed_event_updates(database_url=db)
-    if intake_field == "registration_open_at":
+    if admitted:
         assert agent.call_order == ["assess", "scout", "assess"]
         assert [(row.status, row.proposed_fields) for row in rows] == [
             ("pending", {"registration_status": "sold_out"}),

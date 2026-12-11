@@ -73,7 +73,7 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     ("River Marathon 2027 entries: October 1 – November 12, 2025.", "November 12, 2025",
      None, "closed"),
     ("Applications closed on November 12, 2026.", "November 12, 2026",
-     "2026-11-11T23:30:00Z", "closed"),
+     "2026-11-12", None),
     ("Applications closed on November 12, 2026.", "November 12, 2026",
      "2026-11-12T23:30:00Z", None),
 ])
@@ -95,6 +95,15 @@ def test_explicit_open_survives_future_deadline(reverse):
     decision = resolve_facts(facts[::-1] if reverse else facts)
     assert decision.proposed_fields.registration_status == "open"
     assert decision.field_support[0].quote == "Entries are open."
+
+
+def test_open_and_unscoped_past_deadline_need_more_evidence():
+    decision = resolve_facts([
+        status_fact(quote="Entries are open.", finding="open", deadline_text=None),
+        status_fact(quote="Entries closed on November 12, 2026.",
+                    deadline_text="November 12, 2026"),
+    ])
+    assert decision.action == "inconclusive"
 
 
 def resolve_facts(facts, approved=None):

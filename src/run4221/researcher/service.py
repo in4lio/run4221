@@ -507,12 +507,13 @@ class ResearcherService:
                     )
                 ]
                 handoff_suspects.update(item.evidence for item in rejected)
-                # Intake dates can concern another entry phase on the same page.
-                # Carry only a status-specific rejection or a race-edition mismatch
-                # into the independent status assessment.
+                # Identity and distance describe the whole page. A different edition's
+                # registration window can coexist with a current entry notice.
                 suspect_sources.update(
                     item.evidence for item in rejected
-                    if EventUpdateField.REGISTRATION_STATUS in item.applicable_fields
+                    if AssessmentVerdict.REJECTED in (item.event_identity, item.distance_category)
+                    or EventUpdateField.REGISTRATION_STATUS in item.applicable_fields
+                    or EventUpdateField.EVENT_DATE in item.applicable_fields
                 )
                 observed = intake.decision.proposed_fields
                 race_date = (observed.event_date if observed else None) or (
@@ -521,6 +522,8 @@ class ResearcherService:
                 if (race_date and frozen_event.event_date
                         and race_date[:4] != frozen_event.event_date[:4]):
                     suspect_sources.update(handoff_suspects)
+            else:
+                suspect_sources.update(handoff_suspects)
             handoff = self._status_handoff(
                 gap, intake, captured, frozen_event, source.url, handoff_suspects,
             )

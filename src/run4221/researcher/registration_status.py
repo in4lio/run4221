@@ -33,8 +33,8 @@ after a sellout means sold_out. A waiting list that is itself the standard route
 For closure inferred from dates use entry_deadline, never direct closed. Quote the passage with
 the end of the last standard public application window and copy the closing day, month and year
 into deadline_text exactly as printed. Include the edition label in the same quoted statement
-unless the tracked record already confirms this closing date. Use null for deadline_text on
-direct statements. A future deadline can accompany an explicit statement that entries are open.
+that links the deadline to the tracked race year. Use null for deadline_text on direct
+statements. A future deadline can accompany an explicit statement that entries are open.
 A planned or superseded deadline alone cannot establish closure."""
 
 
@@ -79,6 +79,7 @@ def resolve_registration_status(
     context = {item.name: item.value for item in request.context}
     supported = {}
     invalid_deadline = False
+    unscoped_past_deadline = False
     for fact in check.facts:
         if not (fact.same_event and fact.same_edition and fact.same_distance
                 and fact.standard_public_route):
@@ -107,18 +108,18 @@ def resolve_registration_status(
             if close is None or not close < local_day <= race_day:
                 continue
             editions = deadline_editions(fact.quote, literal, context.get("name", ""))
-            if editions:
-                if editions != {str(race_day.year)}:
-                    continue
-            elif not _matches_approved_deadline(
-                context.get("registration_close_at"), close, timezone,
-            ):
+            if not editions:
+                unscoped_past_deadline = True
+                continue
+            if editions != {str(race_day.year)}:
                 continue
             status = "closed"
         supported.setdefault(status, (page.reference, fact.quote))
 
     if not supported and invalid_deadline:
         raise StatusEvidenceError("unverified_status_deadline")
+    if unscoped_past_deadline and "open" in supported:
+        return abstain("The open status and past deadline need edition-specific evidence.")
     if len(supported) != 1:
         return abstain("No single standard-entry status is supported.")
     status, (reference, quote) = next(iter(supported.items()))
@@ -133,15 +134,3 @@ def resolve_registration_status(
         "field_support": [{"field": "registration_status", "quote": quote,
                            "evidence": [reference]}],
     })
-
-
-def _matches_approved_deadline(value: str | None, close: date, timezone: ZoneInfo) -> bool:
-    if not value:
-        return False
-    try:
-        approved = datetime.fromisoformat(value)
-        if approved.tzinfo is not None:
-            approved = approved.astimezone(timezone)
-        return approved.date() == close
-    except (ValueError, OverflowError):
-        return False
