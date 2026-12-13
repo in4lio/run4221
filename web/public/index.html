@@ -17,7 +17,7 @@
     <link rel="icon" href="/favicon.ico?v=373943c7" sizes="16x16 32x32 48x48" />
     <link rel="icon" href="/favicon.svg?v=373943c7" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=373943c7" />
-    <link rel="stylesheet" href="tracker.css?v=f0961fcc" />
+    <link rel="stylesheet" href="tracker.css?v=0cb8f8f0" />
     <script defer src="tracker.js?v=47e65717"></script>
   </head>
   <body>
@@ -82,11 +82,19 @@
               <div class="rt-menu" id="rt-status-list" role="group" aria-label="Registration" hidden>
                 <label
                   class="rt-option rt-highlight"
-                  title="Highlight races updated since your last visit. Saves the latest post time in this browser until you turn it off."
+                  title="Saves the latest post time in this browser until you turn highlighting off."
                 >
                   Highlight updates
-                  <input type="checkbox" autocomplete="off" disabled />
+                  <input
+                    type="checkbox"
+                    autocomplete="off"
+                    aria-describedby="rt-highlight-hint"
+                    disabled
+                  />
                 </label>
+                <p id="rt-highlight-hint">
+                  Races updated since your last visit appear in yellow. Filters don’t change.
+                </p>
                 <div class="rt-group">
                   <label class="rt-option" title="Show only races with open registration">
                     Open

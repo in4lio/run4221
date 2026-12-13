@@ -254,8 +254,7 @@ html {
 #races42 .rt-toggle[aria-expanded="true"] svg:last-child {
   transform: rotate(180deg);
 }
-#races42 .rt-toggle.rt-picked,
-#races42 .rt-picker:has(.rt-highlight input:checked) .rt-toggle {
+#races42 .rt-toggle.rt-picked {
   border-color: #a1c4dd;
   background: var(--rt-sky);
   color: var(--rt-sea);
@@ -286,7 +285,14 @@ html {
 #races42 #rt-status-list {
   left: auto;
   right: 0;
-  width: max(186px, 100%);
+  width: min(max(250px, 100%), 100cqw - 2 * var(--rt-pad));
+}
+#races42 #rt-highlight-hint {
+  padding: 0 10px 6px;
+  color: var(--rt-slate);
+  font-size: 12px;
+  font-weight: 435;
+  line-height: 1.4;
 }
 #races42 .rt-group,
 #races42 .rt-any + label {
