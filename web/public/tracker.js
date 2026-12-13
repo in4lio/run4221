@@ -111,7 +111,7 @@
     recent: byRecent,
     name: (a, b) => collator.compare(a.name, b.name),
     km: (a, b) => a.km - b.km,
-    date: (a, b) => (a.dates[0] || "").localeCompare(b.dates[0] || ""),
+    date: (a, b) => a.startTime - b.startTime,
     status: (a, b) => statusOf(a)[2] - statusOf(b)[2],
   };
 
@@ -406,9 +406,13 @@
   }
   function render() {
     const { field, dir } = state;
-    const ordered = applyFilters().sort(
-      (a, b) => dir * compare[field](a, b) || (field === "status" ? byDue(a, b) : 0) || byRecent(a, b),
-    );
+    const ordered = applyFilters().sort((a, b) => {
+      // Undated races belong below the calendar in either direction.
+      if (field === "date" && (a.startTime === null || b.startTime === null)) {
+        return Number(a.startTime === null) - Number(b.startTime === null) || byRecent(a, b);
+      }
+      return dir * compare[field](a, b) || (field === "status" ? byDue(a, b) : 0) || byRecent(a, b);
+    });
     root.querySelector(".rt-size").textContent =
       ordered.length + (ordered.length === 1 ? " race" : " races");
     root.querySelector(".rt-empty").hidden = ordered.length > 0;
@@ -474,7 +478,12 @@
       const data = JSON.parse(text);
       if (!Array.isArray(data)) throw new Error("Invalid race list");
       const focused = document.activeElement.closest(".rt-main")?.dataset.id;
-      races = data.map((race, order) => ({ ...race, order }));
+      races = data.map((race, order) => ({
+        ...race,
+        order,
+        // The feed contains ISO calendar dates. Sort ranges by their first day in UTC.
+        startTime: race.dates.length ? day(race.dates[0]).getTime() : null,
+      }));
       rows.clear();
       races.forEach(makeRow);
       populateFilters();
