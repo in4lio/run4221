@@ -13,3 +13,5 @@ build/
 .DS_Store
 data/
 private/
+web/subseries.json
+web/public/races.json

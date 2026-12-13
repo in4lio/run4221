@@ -148,3 +148,28 @@ If Telegram returns an unknown delivery result, the message stays in the moderat
 and is never retried automatically. A moderator must first inspect the channel, then record
 either `Already published` or `Confirmed absent — retry`. Explicit corrections can be
 prepared with `/channel_correction <event-id>` and follow the same preview requirement.
+
+## Public race tracker
+
+The website shows one row per active race with a confirmed publication in
+[@run4221](https://t.me/run4221). The newest post for each race determines
+the default order. Visitors can filter by location and series, sort the table,
+and expand a row for registration details, official links and the channel post.
+
+`web/publish.py` reads the SQLite ledger in read-only mode. It uses the published
+message and its approved registration window, so pending edits and failed sends
+stay out of the list. The publisher checks for changes every 30 seconds and
+atomically replaces the public JSON file. Visible tabs check on the same interval
+and when you return to the tab. This works for posts made through the bot.
+
+Preview a local database with published messages using Python 3.12 or newer.
+Serve only the generated directory.
+
+```sh
+python3 web/publish.py data/run4221.sqlite3 build/site
+python3 -m http.server 8080 --bind 127.0.0.1 --directory build/site
+```
+
+Use `--loop` for continuous updates. An optional local `web/subseries.json`
+maps public event IDs to SuperHalfs subseries names. The site serves its own
+fonts and icons. Their licenses are in `web/public/assets/`.

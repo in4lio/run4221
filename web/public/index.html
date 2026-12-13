@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>The Full’n’Half Running Events Tracker | 42+21</title>
+    <meta
+      name="description"
+      content="Track marathon and half marathon dates, registration openings and deadlines. Filter by location or series and check the latest updates from 42+21."
+    />
+    <link rel="canonical" href="https://run4221.com/" />
+    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="tracker.css" />
+    <script defer src="tracker.js"></script>
+  </head>
+  <body>
+    <div id="races42">
+      <div class="rt-view">
+        <header class="rt-mast">
+          <h1 class="rt-title">The Full’n’Half Running Events Tracker</h1>
+          <a class="rt-follow" href="https://t.me/run4221" target="_blank" rel="noopener noreferrer">
+            <img alt="" width="18" height="15" src="assets/telegram.png" /><span>Telegram</span>
+          </a>
+        </header>
+        <div class="rt-top">
+          <div class="rt-filters" role="group" aria-label="Filter races">
+            <div class="rt-picker">
+              <button
+                type="button"
+                class="rt-toggle"
+                id="rt-location"
+                aria-controls="rt-places"
+                aria-expanded="false"
+              >
+                <svg aria-hidden="true"><use href="assets/icons.svg#globe"></use></svg
+                ><span>All locations</span
+                ><svg aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg>
+              </button>
+              <div class="rt-menu" id="rt-places" role="group" aria-label="Location" hidden></div>
+            </div>
+            <div class="rt-picker">
+              <button
+                type="button"
+                class="rt-toggle"
+                id="rt-series"
+                aria-controls="rt-series-list"
+                aria-expanded="false"
+              >
+                <svg aria-hidden="true"><use href="assets/icons.svg#layers"></use></svg
+                ><span>All series</span
+                ><svg aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg>
+              </button>
+              <div class="rt-menu" id="rt-series-list" role="group" aria-label="Race series" hidden>
+                <button type="button" class="rt-option rt-any">
+                  All series<svg aria-hidden="true"><use href="assets/icons.svg#check"></use></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="rt-info">
+            <div class="rt-results">
+              <span class="rt-size" aria-live="polite">Loading…</span>
+              <button type="button" class="rt-clear" hidden aria-label="Clear filters">
+                <svg aria-hidden="true"><use href="assets/icons.svg#x"></use></svg>Clear<span>
+                  filters</span
+                >
+              </button>
+            </div>
+            <div class="rt-mode">Latest updates first</div>
+            <button
+              class="rt-restore"
+              type="button"
+              aria-label="Latest updates first, restore original order"
+              hidden
+            >
+              <svg aria-hidden="true"><use href="assets/icons.svg#rotate-ccw"></use></svg>Latest updates
+              first
+            </button>
+            <span class="rt-narration" aria-live="polite"></span>
+          </div>
+        </div>
+        <noscript>Enable JavaScript for the race list or follow the Telegram channel above.</noscript>
+        <table aria-label="Races and registration status">
+          <colgroup>
+            <col class="rt-racecol" />
+            <col class="rt-kmcol" />
+            <col class="rt-daycol" />
+            <col class="rt-statuscol" />
+            <col class="rt-linkcol" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col"><button data-sort="name" type="button">Race</button></th>
+              <th scope="col">
+                <button data-sort="km" type="button" aria-label="Distance, km">
+                  <span class="rt-wide">Distance</span><span class="rt-short">km</span>
+                </button>
+              </th>
+              <th scope="col">
+                <button data-sort="date" type="button" aria-label="Race date">
+                  <span class="rt-wide">Race date</span><span class="rt-short">Date</span>
+                </button>
+              </th>
+              <th scope="col">
+                <button data-sort="status" type="button" aria-label="Registration status">
+                  <span class="rt-wide">Registration</span><span class="rt-short">Status</span>
+                </button>
+              </th>
+              <th scope="col"><span class="rt-narration">Details</span></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p class="rt-empty" hidden>No races match these filters. Try another series or location.</p>
+      </div>
+      <template id="rt-item">
+        <tr class="rt-main">
+          <th scope="row">
+            <button type="button" class="rt-name" aria-expanded="false"></button
+            ><span class="rt-city"></span>
+          </th>
+          <td class="rt-dist"><span></span><span class="rt-wide"> km</span></td>
+          <td class="rt-date"><span class="rt-dmy"></span> <span class="rt-year"></span></td>
+          <td class="rt-state">
+            <span class="rt-tag"><span class="rt-dot"></span><span class="rt-word"></span></span
+            ><span class="rt-deadline"></span>
+          </td>
+          <td class="rt-more">
+            <svg aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg>
+          </td>
+        </tr>
+        <tr class="rt-expansion" hidden>
+          <td colspan="5">
+            <div class="rt-flex">
+              <div class="rt-note"></div>
+              <div class="rt-links">
+                <a class="rt-home" target="_blank" rel="noopener noreferrer"
+                  >Official site<svg aria-hidden="true">
+                    <use href="assets/icons.svg#arrow-up-right"></use></svg
+                ></a>
+                <a class="rt-register" target="_blank" rel="noopener noreferrer"
+                  >Registration<svg aria-hidden="true">
+                    <use href="assets/icons.svg#arrow-up-right"></use></svg
+                ></a>
+                <a class="rt-post" target="_blank" rel="noopener noreferrer"
+                  ><svg aria-hidden="true"><use href="assets/icons.svg#send"></use></svg>Telegram post</a
+                >
+              </div>
+            </div>
+          </td>
+        </tr>
+      </template>
+    </div>
+  </body>
+</html>
