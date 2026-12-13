@@ -20,7 +20,9 @@
     return img;
   }
   const locationButton = root.querySelector("#rt-location"),
-    seriesButton = root.querySelector("#rt-series");
+    seriesButton = root.querySelector("#rt-series"),
+    statusButton = root.querySelector("#rt-status");
+  const openOnly = root.querySelector("#rt-open-only");
   const places = root.querySelector("#rt-places"),
     seriesList = root.querySelector("#rt-series-list");
   const allSeries = seriesList.querySelector(".rt-any");
@@ -200,7 +202,8 @@
     if (event.key === highlightKey || event.key === null) highlightUpdates();
   });
 
-  let state = { field: "recent", dir: 1, open: null, region: "", nation: "", series: [] };
+  const defaultFilters = { region: "", nation: "", series: [], openOnly: false };
+  let state = { field: "recent", dir: 1, open: null, ...defaultFilters };
   function makeIcon(name) {
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
@@ -299,7 +302,7 @@
     });
     rows.set(p.id, [main, extra]);
   }
-  const triggers = [locationButton, seriesButton];
+  const triggers = [locationButton, seriesButton, statusButton];
   function toggleMenu(next = null) {
     for (const trigger of triggers) {
       const menu = document.getElementById(trigger.getAttribute("aria-controls"));
@@ -330,7 +333,7 @@
     }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const menu = document.getElementById(trigger.getAttribute("aria-controls"));
-    const items = [...menu.querySelectorAll("button,input")];
+    const items = [...menu.querySelectorAll("button:enabled,input:enabled")];
     const at = items.indexOf(document.activeElement);
     if (at < 0 && document.activeElement !== trigger) return;
     let next;
@@ -414,6 +417,7 @@
     seriesButton.focus({ preventScroll: true });
     update({ series: [] });
   });
+  openOnly.addEventListener("change", () => update({ openOnly: openOnly.checked }));
   function applyFilters() {
     const { region, nation, series } = state;
     const countries = geography.get(region);
@@ -433,9 +437,15 @@
     seriesButton.classList.toggle("rt-picked", series.length > 0);
     allSeries.setAttribute("aria-pressed", String(!series.length));
     checks.forEach((c) => (c.checked = series.includes(c.value)));
-    clear.hidden = !(series.length || region || nation);
+    openOnly.checked = state.openOnly;
+    statusButton.querySelector("span").textContent = state.openOnly ? "Open" : "Status";
+    statusButton.classList.toggle("rt-picked", state.openOnly);
+    if (state.openOnly) statusButton.setAttribute("aria-label", "Status: Open");
+    else statusButton.removeAttribute("aria-label");
+    clear.hidden = !(series.length || region || nation || state.openOnly);
     return races.filter(
       (r) =>
+        (!state.openOnly || r.status === "open") &&
         (!series.length || series.includes(r.series)) &&
         (!region || countries.includes(r.country)) &&
         (!nation || nation === r.country),
@@ -484,7 +494,7 @@
     update({ field, dir: field !== "recent" && state.field === field ? -state.dir : 1 });
   }
   clear.addEventListener("click", () => {
-    update({ series: [], region: "", nation: "" });
+    update(defaultFilters);
     locationButton.focus({ preventScroll: true });
   });
   buttons.forEach((b) => b.addEventListener("click", () => sort(b.dataset.sort)));

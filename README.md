@@ -156,10 +156,11 @@ The website shows one row per active race with a confirmed publication in
 the default order. Visitors can filter by location and series, sort the table,
 and expand a row for registration details, official links and the channel post.
 
-**Highlight updated** is off by default. When enabled, it saves the latest
-public post timestamp in this browser's local storage. Newer posts highlight
-their races in pale yellow until the next page load. Turning the option off
-removes the saved timestamp.
+The **Status** menu has two independent options, both off by default.
+**Open** shows only races with open registration. **Highlight updates** saves
+the latest public post timestamp in this browser's local storage. Races with
+newer posts appear in pale yellow until the next page load. Clearing filters
+keeps highlighting on. Turning off highlighting removes the saved timestamp.
 
 `web/publish.py` reads the SQLite ledger in read-only mode. It uses the published
 message and its approved registration window, so pending edits and failed sends

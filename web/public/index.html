@@ -17,8 +17,8 @@
     <link rel="icon" href="/favicon.ico?v=373943c7" sizes="16x16 32x32 48x48" />
     <link rel="icon" href="/favicon.svg?v=373943c7" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=373943c7" />
-    <link rel="stylesheet" href="tracker.css?v=bcb8251c" />
-    <script defer src="tracker.js?v=676153c5"></script>
+    <link rel="stylesheet" href="tracker.css?v=f64bccde" />
+    <script defer src="tracker.js?v=ffae7ccc"></script>
   </head>
   <body>
     <div id="races42">
@@ -63,14 +63,37 @@
                 </button>
               </div>
             </div>
+            <div class="rt-picker">
+              <button
+                type="button"
+                class="rt-toggle"
+                id="rt-status"
+                aria-controls="rt-status-list"
+                aria-expanded="false"
+              >
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M3 7h3m6 0h9M3 17h9m6 0h3"></path>
+                  <circle cx="9" cy="7" r="3"></circle>
+                  <circle cx="15" cy="17" r="3"></circle>
+                </svg>
+                <span>Status</span>
+                <svg aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg>
+              </button>
+              <div class="rt-menu" id="rt-status-list" role="group" aria-label="Status" hidden>
+                <label
+                  class="rt-option rt-highlight"
+                  title="Highlight races updated since your last visit. Saves the latest post time in this browser until you turn it off."
+                >
+                  Highlight updates
+                  <input type="checkbox" autocomplete="off" disabled />
+                </label>
+                <label class="rt-option" title="Show only races with open registration">
+                  Open
+                  <input type="checkbox" id="rt-open-only" autocomplete="off" />
+                </label>
+              </div>
+            </div>
           </div>
-          <label
-            class="rt-highlight"
-            title="Highlight races updated since your last visit. Saves the latest post time in this browser until you turn it off."
-          >
-            <input type="checkbox" autocomplete="off" disabled />
-            Highlight updated
-          </label>
           <div class="rt-info">
             <div class="rt-results">
               <span class="rt-size" aria-live="polite">Loading…</span>
@@ -125,7 +148,7 @@
           </thead>
           <tbody></tbody>
         </table>
-        <p class="rt-empty" hidden>No races match these filters. Try another series or location.</p>
+        <p class="rt-empty" hidden>No races match these filters. Try clearing a filter.</p>
       </div>
       <template id="rt-item">
         <tr class="rt-main">
