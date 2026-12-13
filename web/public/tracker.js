@@ -163,6 +163,43 @@
   const buttons = [...root.querySelectorAll("button[data-sort]")];
   const rows = new Map();
 
+  const highlight = root.querySelector(".rt-highlight input");
+  const highlightKey = "run4221.latestPost";
+  let previousVisit = null;
+
+  function highlightUpdates(toggled = false) {
+    // The feed uses sortable UTC timestamps, even for posts without a Telegram ID.
+    const latest = races.reduce((max, r) => (r.stamp > max ? r.stamp : max), "");
+    try {
+      if (toggled) {
+        if (highlight.checked) localStorage.setItem(highlightKey, latest);
+        else localStorage.removeItem(highlightKey);
+      }
+      const saved = localStorage.getItem(highlightKey);
+      // Advance the marker for the next visit, keeping this page's baseline fixed.
+      previousVisit = saved ? previousVisit ?? saved : null;
+      if (saved && latest > saved) localStorage.setItem(highlightKey, latest);
+      highlight.disabled = !saved && !latest;
+    } catch {
+      previousVisit = null;
+      highlight.disabled = true;
+      highlight.parentElement.title = "Highlighting needs access to storage in this browser.";
+    }
+    highlight.checked = !!previousVisit;
+    for (const race of races) {
+      const [row] = rows.get(race.id);
+      const updated = !!previousVisit && race.stamp > previousVisit;
+      row.classList.toggle("rt-updated", updated);
+      const name = row.querySelector(".rt-name");
+      if (updated) name.setAttribute("aria-description", "Updated since your last visit");
+      else name.removeAttribute("aria-description");
+    }
+  }
+  highlight.addEventListener("change", () => highlightUpdates(true));
+  window.addEventListener("storage", (event) => {
+    if (event.key === highlightKey || event.key === null) highlightUpdates();
+  });
+
   let state = { field: "recent", dir: 1, open: null, region: "", nation: "", series: [] };
   function makeIcon(name) {
     const ns = "http://www.w3.org/2000/svg";
@@ -488,6 +525,7 @@
       races.forEach(makeRow);
       populateFilters();
       render();
+      highlightUpdates();
       if (focused) rows.get(focused)?.[0].querySelector(".rt-name").focus({ preventScroll: true });
       lastFeed = text;
     } catch (error) {

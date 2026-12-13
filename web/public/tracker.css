@@ -56,6 +56,7 @@ html {
   --rt-over: #f5f8fb;
   --rt-head: #f6f7f9;
   --rt-sky: #e9f3fb;
+  --rt-highlight: #fff5d6;
   position: relative;
   isolation: isolate;
   --rt-pad: clamp(18px, 3.2cqw, 36px);
@@ -201,7 +202,7 @@ html {
 #races42 .rt-top {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 10px;
   padding: 14px var(--rt-pad);
 }
 #races42 .rt-filters,
@@ -215,19 +216,37 @@ html {
   position: relative;
   min-width: 0;
 }
-#races42 .rt-toggle {
+#races42 .rt-toggle,
+#races42 .rt-size,
+#races42 .rt-highlight,
+#races42 .rt-mode,
+#races42 .rt-restore,
+#races42 thead button {
+  font: 535 13px/1.3 var(--rt-font);
+  letter-spacing: -0.01em;
+}
+#races42 .rt-toggle,
+#races42 .rt-highlight {
   display: flex;
   align-items: center;
   gap: 9px;
-  width: 180px;
   min-height: 38px;
   border: 1px solid #d5dbe2;
   border-radius: 7px;
   background: var(--rt-paper);
   padding: 0 12px;
   color: #303944;
-  font: 535 13px/1.3 var(--rt-font);
-  letter-spacing: -0.01em;
+}
+#races42 .rt-toggle {
+  width: 180px;
+}
+#races42 .rt-highlight {
+  cursor: pointer;
+  flex: none;
+}
+#races42 .rt-highlight:has(:checked) {
+  background: var(--rt-highlight);
+  border-color: #dfc477;
 }
 #races42 .rt-toggle > span {
   flex: 1;
@@ -240,6 +259,7 @@ html {
   height: 14px;
   margin-left: auto;
 }
+#races42 .rt-highlight:hover,
 #races42 .rt-toggle:hover,
 #races42 .rt-toggle[aria-expanded="true"] {
   border-color: #9ca6b1;
@@ -313,14 +333,17 @@ html {
 #races42 .rt-menu label.rt-option {
   min-height: 40px;
 }
-#races42 .rt-menu input[type="checkbox"] {
+#races42 input[type="checkbox"] {
   appearance: auto;
-  margin: 0 0 0 auto;
+  margin: 0;
   accent-color: var(--rt-sea);
   width: 15px;
   height: 15px;
   flex: none;
   cursor: pointer;
+}
+#races42 .rt-menu input[type="checkbox"] {
+  margin-left: auto;
 }
 #races42 .rt-option .rt-emblem {
   margin: 0;
@@ -382,12 +405,13 @@ html {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  margin-left: 10px;
   gap: 12px;
   flex: 1;
 }
 #races42 .rt-size {
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  text-wrap: balance;
 }
 #races42 .rt-size,
 #races42 .rt-mode,
@@ -396,13 +420,15 @@ html {
   align-items: center;
   gap: 7px;
   min-height: 44px;
-  font: 500 12.5px/1.3 var(--rt-font);
-  letter-spacing: -0.008em;
   color: var(--rt-slate);
+}
+#races42 .rt-mode,
+#races42 .rt-restore {
+  text-align: right;
+  text-wrap: balance;
 }
 #races42 .rt-restore {
   color: var(--rt-sea);
-  font-weight: 620;
 }
 #races42 .rt-restore:hover {
   text-decoration: underline;
@@ -450,9 +476,6 @@ html {
   min-height: 42px;
   width: 100%;
   color: var(--rt-slate);
-  font-weight: 560;
-  font-size: 12.5px;
-  letter-spacing: -0.012em;
 }
 /* On small screens leave enough room for an expanded race and its links. */
 @media (max-height: 680px) and (max-width: 510px), (max-height: 460px) {
@@ -487,6 +510,12 @@ html {
 #races42 tr:not(.rt-expansion) > :first-child {
   padding-left: var(--rt-pad);
   padding-right: 18px;
+}
+#races42 .rt-main.rt-updated > * {
+  background: var(--rt-highlight);
+}
+#races42 .rt-main.rt-updated > :first-child {
+  box-shadow: inset 3px 0 #b67a14;
 }
 #races42 .rt-main:focus-within > *,
 #races42 .rt-main.rt-current > *,
@@ -657,12 +686,16 @@ html {
   line-height: 1.55;
   color: var(--rt-slate);
 }
-@container (max-width:755px) {
+@container (max-width:945px) {
   #races42 .rt-top {
-    display: block;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 9px;
     padding: 14px var(--rt-pad) 0;
   }
   #races42 .rt-info {
+    grid-column: 1 / -1;
+    margin-left: 0;
     height: 50px;
   }
   #races42 .rt-filters {
@@ -674,6 +707,9 @@ html {
     width: 100%;
     gap: 7px;
     padding-inline: 10px;
+  }
+  #races42 .rt-highlight {
+    align-self: stretch;
   }
   #races42 #rt-series-list {
     left: auto;
@@ -709,7 +745,6 @@ html {
   }
   #races42 thead button {
     gap: 4px;
-    font-size: 12px;
   }
   #races42 .rt-dist,
   #races42 .rt-date {
@@ -787,17 +822,33 @@ html {
     gap: 10px;
     padding-block: 14px;
   }
-  #races42 .rt-follow,
-  #races42 .rt-toggle {
+  #races42 .rt-follow {
     min-height: 44px;
+  }
+  #races42 .rt-top {
+    grid-template-columns: minmax(0, 1fr) 102px;
+    column-gap: 6px;
+  }
+  #races42 .rt-filters {
+    grid-template-columns: 1.12fr 1fr;
+    gap: 6px;
+  }
+  #races42 .rt-toggle,
+  #races42 .rt-highlight {
+    min-height: 44px;
+    gap: 6px;
+    padding-inline: 8px;
+  }
+  #races42 .rt-toggle svg:first-child {
+    display: none;
+  }
+  #races42 #rt-series-list {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
   }
   #races42 .rt-info {
     height: 46px;
-  }
-  #races42 .rt-size,
-  #races42 .rt-mode,
-  #races42 .rt-restore {
-    font-size: 12px;
   }
   #races42 .rt-results {
     gap: 9px;
@@ -809,10 +860,8 @@ html {
     display: none;
   }
   #races42 thead button {
-    font-size: 12px;
     gap: 3px;
     min-height: 44px;
-    letter-spacing: 0;
   }
   #races42 thead button svg {
     width: 12px;
@@ -895,14 +944,24 @@ html {
     padding: 0 10px;
     gap: 6px;
   }
-  #races42 .rt-toggle {
+  #races42 .rt-toggle,
+  #races42 .rt-size,
+  #races42 .rt-highlight,
+  #races42 .rt-mode,
+  #races42 .rt-restore,
+  #races42 thead button {
     font-size: 12px;
-    gap: 6px;
-    padding-inline: 8px;
+  }
+  #races42 .rt-top {
+    grid-template-columns: minmax(0, 1fr) 92px;
+  }
+  #races42 .rt-toggle,
+  #races42 .rt-highlight {
+    gap: 4px;
+    padding-inline: 6px;
   }
   #races42 .rt-mode,
   #races42 .rt-restore {
-    font-size: 12px;
     gap: 4px;
   }
   #races42 .rt-kmcol {
@@ -942,6 +1001,7 @@ html {
   #races42 .rt-links a,
   #races42 .rt-follow,
   #races42 thead button,
+  #races42 .rt-highlight,
   #races42 .rt-toggle,
   #races42 .rt-menu .rt-option {
     min-height: 44px;
