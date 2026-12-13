@@ -438,9 +438,9 @@
     allSeries.setAttribute("aria-pressed", String(!series.length));
     checks.forEach((c) => (c.checked = series.includes(c.value)));
     openOnly.checked = state.openOnly;
-    statusButton.querySelector("span").textContent = state.openOnly ? "Open" : "Status";
+    statusButton.querySelector("span").textContent = state.openOnly ? "Open" : "Registration";
     statusButton.classList.toggle("rt-picked", state.openOnly);
-    if (state.openOnly) statusButton.setAttribute("aria-label", "Status: Open");
+    if (state.openOnly) statusButton.setAttribute("aria-label", "Registration: Open");
     else statusButton.removeAttribute("aria-label");
     clear.hidden = !(series.length || region || nation || state.openOnly);
     return races.filter(

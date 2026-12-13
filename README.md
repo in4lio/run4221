@@ -156,7 +156,7 @@ The website shows one row per active race with a confirmed publication in
 the default order. Visitors can filter by location and series, sort the table,
 and expand a row for registration details, official links and the channel post.
 
-The **Status** menu has two independent options, both off by default.
+The **Registration** menu has two independent options, both off by default.
 **Open** shows only races with open registration. **Highlight updates** saves
 the latest public post timestamp in this browser's local storage. Races with
 newer posts appear in pale yellow until the next page load. Clearing filters
