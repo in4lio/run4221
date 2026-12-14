@@ -72,6 +72,7 @@ def add_source(
     public_id: str = "test.42",
     distance: str = "marathon",
     registration_url: str | None = None,
+    registration_open_at: str | None = None,
 ) -> str:
     event = add_event(
         EventCreate(
@@ -85,6 +86,7 @@ def add_source(
             regions=("global", "eu", "de"),
             official_url=f"https://official.example/{public_id}",
             registration_url=registration_url,
+            registration_open_at=registration_open_at,
         ),
         database_url=database_url(tmp_path),
     )
@@ -342,7 +344,50 @@ def test_loop_survives_job_failure_and_runs_next_cycle(tmp_path: Path) -> None:
     asyncio.run(app.run_loop(max_cycles=2))
 
     assert len(factory.calls) == 1
-    assert sleeps == [app.settings.interval_seconds]
+    assert sleeps == [60]
+
+
+def test_calendar_poll_sees_new_opening_between_regular_cycles(tmp_path: Path) -> None:
+    initialize(tmp_path)
+    first = add_source(tmp_path, public_id="first.42")
+    add_source(tmp_path, public_id="ordinary.42")
+    factory = Factory(tmp_path, failures=[False, True])
+    app = worker(tmp_path, factory, interval_seconds=86400, max_events_per_cycle=1)
+    app.initialize_health()
+    clock = NOW
+
+    async def advance(seconds: float) -> None:
+        nonlocal clock
+        assert seconds == 60
+        clock += timedelta(seconds=seconds)
+        if clock == NOW + timedelta(minutes=1):
+            add_source(tmp_path, public_id="new.42", registration_open_at=clock.isoformat())
+
+    app.now = lambda: clock
+    app.sleep = advance
+    asyncio.run(app.run_loop(max_cycles=3))
+
+    assert factory.calls == [("refresh", first), ("refresh", "new.42")]
+    assert app.health.read().consecutive_failures == 1
+    restarted = worker(tmp_path, factory, max_checks_per_day=2)
+    restarted.initialize_health()
+    restarted.now = lambda: clock
+    assert asyncio.run(restarted.run_cycle()).attempted == 0
+
+
+def test_disabled_loop_leaves_due_registration_for_enabled_worker(tmp_path: Path) -> None:
+    initialize(tmp_path)
+    event_id = add_source(tmp_path, registration_open_at=NOW.isoformat())
+    factory = Factory(tmp_path)
+    app = worker(tmp_path, factory, schedule_enabled=False)
+    app.initialize_health()
+    app.sleep = lambda seconds: asyncio.sleep(0)
+    asyncio.run(app.run_loop(max_cycles=2))
+    assert factory.calls == []
+    enabled = worker(tmp_path, factory)
+    enabled.initialize_health()
+    assert asyncio.run(enabled.run_cycle()).attempted == 1
+    assert factory.calls == [("refresh", event_id)]
 
 
 def prepare_absent_decision(

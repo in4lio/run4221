@@ -72,6 +72,7 @@ class ResearcherSettings(BaseSettings):
     )
 
     max_events_per_cycle: int = Field(default=5, ge=1, le=100)
+    max_checks_per_day: int = Field(default=10, ge=1, le=100)
     max_candidates_per_cycle: int = Field(default=3, ge=1, le=100)
     max_agent_turns_per_job: int = Field(default=6, ge=1, le=20)
     max_web_searches_per_job: int = Field(default=2, ge=0, le=20)

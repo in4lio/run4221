@@ -141,6 +141,21 @@ Once an event is tracked, the bot monitors it in the background. When registrati
 a date changes, a race sells out, or useful new information appears, the system prepares
 an update and publishes it to the channel and website after the required review.
 
+With `RESEARCHER_SCHEDULE_ENABLED=true`, the researcher checks the approved
+registration calendar every minute between jobs. It uses the latest opening and
+closing times for each monitored race. For dates without a time, it checks at 09:00
+for openings and 20:00 for closings in the race's time zone. Moving or removing a
+date updates the schedule automatically. A calendar check fetches evidence and
+follows the same moderation rules as a regular check.
+
+Due dates take priority over the regular rotation, even if the race was checked
+less than 24 hours ago. The worker reserves capacity for later changes on the same
+UTC day. The remaining places go to the races checked least recently, at the interval
+set by `RESEARCHER_INTERVAL_SECONDS`. `RESEARCHER_MAX_EVENTS_PER_CYCLE` limits each
+batch. `RESEARCHER_MAX_CHECKS_PER_DAY` limits all scheduled attempts combined
+(default 10 per UTC day), including failed attempts and restarts. If the daily
+limit is exhausted, missed transitions remain eligible for up to 24 hours.
+
 The Telegram channel is a news feed, not an administrative log. First announcements and
 detected changes require a separate public-preview action. Only reminders derived from
 approved registration dates can publish automatically; edits, queue activity, archive,

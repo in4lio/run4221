@@ -182,6 +182,18 @@ class EventSource(Base):
     event: Mapped[Event] = relationship(back_populates="sources")
 
 
+class ScheduledResearchAttempt(Base):
+    """Keep the daily spend even if the event or its sources are replaced."""
+
+    __tablename__ = "scheduled_research_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(140))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    reason: Mapped[str] = mapped_column(String(20))
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class EventEdition(Base):
     __tablename__ = "event_editions"
     __table_args__ = (UniqueConstraint("event_id", "edition_label"),)

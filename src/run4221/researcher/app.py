@@ -16,9 +16,8 @@ from run4221.db.research import (
     ResearchSourceRecord,
     find_research_queue_reference,
     get_refresh_source,
-    list_due_sources,
-    mark_source_checked,
 )
+from run4221.db.research_schedule import claim_scheduled_check
 from run4221.db.session import require_initialized_database
 from run4221.researcher.artifacts import (
     QueueResolution,
@@ -37,7 +36,7 @@ from run4221.researcher.service import (
 )
 
 LOGGER = logging.getLogger(__name__)
-DAILY_WINDOW = timedelta(days=1)
+CALENDAR_POLL_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -150,28 +149,29 @@ class ResearcherWorker:
         if not self.settings.schedule_enabled:
             return CycleResult()
 
-        now = self.now()
-        sources = await asyncio.to_thread(
-            list_due_sources,
-            due_before=now - DAILY_WINDOW,
-            limit=self.settings.max_events_per_cycle,
-            event_public_id=self.settings.schedule_event_id,
-            database_url=self.settings.database_url,
-        )
+        return await self._run_scheduled(include_regular=True, shadow=shadow)
+
+    async def _run_scheduled(self, *, include_regular: bool, shadow: bool) -> CycleResult:
         attempted = failed = 0
-        for source in sources:
-            if not await asyncio.to_thread(
-                mark_source_checked,
-                source.source_id,
-                checked_at=now,
+        for _ in range(self.settings.max_events_per_cycle):
+            check = await asyncio.to_thread(
+                claim_scheduled_check,
+                now=self.now(),
+                daily_limit=self.settings.max_checks_per_day,
+                include_regular=include_regular,
+                event_public_id=self.settings.schedule_event_id,
                 database_url=self.settings.database_url,
-            ):
-                continue
-            execution = await self._execute_refresh(source, shadow=shadow)
+            )
+            if check is None:
+                break
+            LOGGER.info(
+                "Scheduled check event=%s reason=%s due=%s",
+                check.source.event.public_id, check.reason, check.due_at,
+            )
+            execution = await self._execute_refresh(check.source, shadow=shadow)
             attempted += 1
             failed += int(execution.failed)
 
-        self.health.set_idle(enabled=True)
         return CycleResult(attempted=attempted, failed=failed)
 
     def prune_expired_runs(self) -> int:
@@ -189,15 +189,25 @@ class ResearcherWorker:
 
     async def run_loop(self, *, shadow: bool = False, max_cycles: int | None = None) -> None:
         cycles = 0
+        next_regular = self.now()
         while max_cycles is None or cycles < max_cycles:
+            now = self.now()
             try:
-                await self.run_cycle(shadow=shadow)
+                if now >= next_regular:
+                    next_regular = now + timedelta(seconds=self.settings.interval_seconds)
+                    await self.run_cycle(shadow=shadow)
+                elif self.settings.schedule_enabled:
+                    # Check for approved date changes without repeating artifact maintenance.
+                    await self._run_scheduled(include_regular=False, shadow=shadow)
             except Exception:
                 LOGGER.exception("Researcher cycle failed; continuing after the interval.")
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 return
-            await self.sleep(self.settings.interval_seconds)
+            delay = max(0, (next_regular - self.now()).total_seconds())
+            if self.settings.schedule_enabled:
+                delay = min(delay, CALENDAR_POLL_SECONDS)
+            await self.sleep(delay)
 
     async def _execute_refresh(
         self,
