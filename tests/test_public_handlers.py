@@ -207,7 +207,7 @@ def test_start_uses_help_text() -> None:
     )
     assert '<a href="https://t.me/run4221">@run4221</a>' in message.answers[0]
     assert '<a href="https://run4221.com">run4221.com</a>' in message.answers[0]
-    assert "You can control me by sending these commands:" in message.answers[0]
+    assert "run4221.com</a>.\n\nYou can control me by sending these commands:" in message.answers[0]
     assert "<b>Events</b>" not in message.answers[0]
     assert "<b>Suggestions</b>" not in message.answers[0]
     assert "/list_events &lt;tag&gt; - list events by tag, e.g. <i>major</i>" in message.answers[0]

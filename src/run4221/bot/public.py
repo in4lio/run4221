@@ -40,9 +40,6 @@ from run4221.events import (
 router = Router(name="public")
 logger = logging.getLogger(__name__)
 
-IMPLEMENTATION_NOTICE = (
-    "<b>🚧 Service is currently in implementation stage.</b>"
-)
 START_WELCOME = "Welcome to Full’n’Half running events tracker!"
 PUBLIC_LIST_EVENTS_CALLBACK = "public:list_events"
 PUBLIC_SEARCH_BERLIN_CALLBACK = "public:search:berlin"
@@ -140,8 +137,6 @@ def format_help_text(*, include_moderator: bool) -> str:
         "Content is managed by AI agents, with public updates posted in "
         "<a href=\"https://t.me/run4221\">@run4221</a> and "
         "<a href=\"https://run4221.com\">run4221.com</a>.",
-        "",
-        IMPLEMENTATION_NOTICE,
         "",
         "You can control me by sending these commands:",
         "",

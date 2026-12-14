@@ -45,8 +45,6 @@ Keep the public channel as a Telegram link in the intro.
 ```html
 I can help you track marathon and half marathon registration openings. Public updates are posted in <a href="https://t.me/run4221">@run4221</a>.
 
-<b>Service is currently in implementation stage.</b>
-
 You can control me by sending these commands:
 
 /start - show this message
