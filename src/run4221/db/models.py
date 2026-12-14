@@ -320,6 +320,13 @@ class PromptVersion(Base):
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class SuggestionAlertCursor(Base):
+    __tablename__ = "suggestion_alert_cursors"
+
+    moderator_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    last_suggestion_id: Mapped[int] = mapped_column(Integer)
+
+
 class EventSuggestion(Base):
     __tablename__ = "event_suggestions"
 

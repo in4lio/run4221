@@ -10,9 +10,11 @@ from run4221.bot.commands import configure_bot_commands
 from run4221.bot.fallback import router as fallback_router
 from run4221.bot.moderator import router as moderator_router
 from run4221.bot.public import router as public_router
+from run4221.bot.suggestion_alerts import run_suggestion_alerts
 from run4221.bot.suggestions import router as suggestions_router
 from run4221.config import get_settings
 from run4221.db.bootstrap import initialize_database
+from run4221.db.repository import initialize_suggestion_alerts
 from run4221.db.session import require_initialized_database
 from run4221.posting.scheduler import run_channel_publisher_loop
 
@@ -42,15 +44,26 @@ async def main() -> None:
 
     await configure_bot_commands(bot, settings.moderator_ids)
     logging.getLogger(__name__).info("Starting %s in polling mode", settings.telegram_bot_username)
-    publisher_task = None
+    tasks = []
+    recipient = settings.suggestion_alert_recipient
+    if recipient is not None:
+        initialize_suggestion_alerts(recipient, database_url=settings.database_url)
+        tasks.append(
+            asyncio.create_task(
+                run_suggestion_alerts(bot, recipient, database_url=settings.database_url),
+                name="private-suggestion-alerts",
+            )
+        )
     if settings.telegram_channel_posting_enabled:
-        publisher_task = asyncio.create_task(
-            run_channel_publisher_loop(
-                bot,
-                database_url=settings.database_url,
-                interval_seconds=settings.telegram_channel_poll_seconds,
-            ),
-            name="telegram-channel-publisher",
+        tasks.append(
+            asyncio.create_task(
+                run_channel_publisher_loop(
+                    bot,
+                    database_url=settings.database_url,
+                    interval_seconds=settings.telegram_channel_poll_seconds,
+                ),
+                name="telegram-channel-publisher",
+            )
         )
     else:
         logging.getLogger(__name__).info("Telegram channel publishing is disabled")
@@ -60,10 +73,11 @@ async def main() -> None:
             allowed_updates=dispatcher.resolve_used_update_types(),
         )
     finally:
-        if publisher_task is not None:
-            publisher_task.cancel()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
-                await publisher_task
+                await task
 
 
 def run() -> None:

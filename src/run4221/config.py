@@ -34,6 +34,7 @@ class Settings(TelegramChannelSettings):
     telegram_moderator_accounts: str = ""
     telegram_moderator_ids: str = ""
     telegram_moderator_usernames: str = ""
+    telegram_suggestion_alert_user_id: int | None = Field(default=None, gt=0)
     run4221_prompt_source: Literal["file", "db"] = "file"
     run4221_prompt_dir: str = "private/prompts"
     openai_api_key: SecretStr | None = None
@@ -58,8 +59,20 @@ class Settings(TelegramChannelSettings):
 
     @model_validator(mode="after")
     def validate_moderator_accounts(self) -> Self:
-        self.configured_moderator_accounts()
+        ids, _ = self.configured_moderator_accounts()
+        recipient = self.telegram_suggestion_alert_user_id
+        if recipient is not None and recipient not in ids:
+            raise ValueError("The suggestion alert recipient must be a configured moderator.")
         return self
+
+    @property
+    def suggestion_alert_recipient(self) -> int | None:
+        if self.telegram_suggestion_alert_user_id is not None:
+            return self.telegram_suggestion_alert_user_id
+        ids = self.moderator_ids
+        if self.app_env == "production" and len(ids) == 1 and ids[0] > 0:
+            return ids[0]
+        return None
 
     @property
     def moderator_accounts(self) -> ModeratorAccounts:

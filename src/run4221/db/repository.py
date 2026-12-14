@@ -548,6 +548,46 @@ def count_event_suggestions(
         )
 
 
+def initialize_suggestion_alerts(moderator_id: int, *, database_url: str) -> None:
+    """Skip the existing queue on first activation only. Resume it on restart."""
+
+    def initialize(session: Session) -> None:
+        if session.get(models.SuggestionAlertCursor, str(moderator_id)) is None:
+            latest = session.scalar(
+                select(models.EventSuggestion.id).order_by(models.EventSuggestion.id.desc()).limit(1)
+            )
+            session.add(
+                models.SuggestionAlertCursor(
+                    moderator_id=str(moderator_id), last_suggestion_id=latest or 0
+                )
+            )
+
+    run_serialized_transaction(initialize, database_url=database_url)
+
+
+def next_suggestion_alert(moderator_id: int, *, database_url: str) -> EventSuggestionRecord | None:
+    with session_scope(database_url) as session:
+        cursor = session.get_one(models.SuggestionAlertCursor, str(moderator_id))
+        suggestion = session.scalar(
+            select(models.EventSuggestion)
+            .where(
+                models.EventSuggestion.id > cursor.last_suggestion_id,
+                models.EventSuggestion.status == "pending",
+            )
+            .order_by(models.EventSuggestion.id)
+            .limit(1)
+        )
+        return event_suggestion_to_record(suggestion) if suggestion else None
+
+
+def acknowledge_suggestion_alert(
+    moderator_id: int, suggestion_id: int, *, database_url: str
+) -> None:
+    with session_scope(database_url) as session:
+        cursor = session.get_one(models.SuggestionAlertCursor, str(moderator_id))
+        cursor.last_suggestion_id = max(cursor.last_suggestion_id, suggestion_id)
+
+
 def get_event_suggestion(
     suggestion_id: int,
     *,

@@ -125,6 +125,13 @@ If an event is missing, a user can suggest it with `/suggest`. The suggestion go
 review queue, where a moderator or AI-assisted workflow checks the official source,
 confirms the event details, and adds it to tracking when it looks right.
 
+The bot checks for new pending suggestions every 10 seconds. It sends a private
+Telegram card with a **Show** button to the sole production moderator. With multiple
+moderators, set `TELEGRAM_SUGGESTION_ALERT_USER_ID` to one configured moderator's
+numeric ID. The recipient must have started the bot. The first run skips existing
+suggestions. Later runs resume from the last successful delivery. Both subscriber
+and researcher suggestions use this queue. Alerts are independent of channel posts.
+
 The long-term workflow should be handled mostly by AI agents. One agent discovers event
 profiles from official URLs, another keeps checking registration pages, and another can
 prepare update drafts for moderator review. Humans stay in the loop for uncertain cases,
