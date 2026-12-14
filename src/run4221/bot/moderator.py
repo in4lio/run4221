@@ -3592,13 +3592,7 @@ def _researcher_suggestion_evidence(suggestion) -> str | None:
 
 
 def _researcher_suggestion_provenance(suggestion) -> ResearcherProvenance | None:
-    if any(
-        (
-            suggestion.submitter_user_id,
-            suggestion.submitter_username,
-            suggestion.submitter_display_name,
-        )
-    ):
+    if suggestion.source != "system":
         return None
     return parse_researcher_provenance(suggestion.note)
 
@@ -4011,11 +4005,7 @@ def format_suggestion_detail(suggestion, *, sequence: int | None = None) -> str:
             format_distance_input_value(suggestion.distances),
             kind="tag",
         ),
-        format_field_line(
-            "From",
-            format_submitter(suggestion),
-            kind=format_submitter_kind(suggestion),
-        ),
+        format_field_line("From", format_submitter(suggestion)),
     ]
     if suggestion.note:
         lines.append(format_field_line("Note", suggestion.note))
@@ -5000,25 +4990,11 @@ def format_region_tags(regions: tuple[str, ...]) -> str | None:
 
 
 def format_submitter(suggestion) -> str:
-    if suggestion.submitter_username:
-        return f"@{suggestion.submitter_username}"
-    if suggestion.submitter_display_name:
-        return str(suggestion.submitter_display_name)
-    if suggestion.submitter_user_id:
-        return str(suggestion.submitter_user_id)
-
-    if _researcher_suggestion_evidence(suggestion):
-        return "Researcher worker"
-
+    if suggestion.source == "telegram":
+        return "Telegram user"
+    if suggestion.source == "seed":
+        return "Seed list"
     return "unknown"
-
-
-def format_submitter_kind(suggestion) -> str:
-    if suggestion.submitter_user_id and not (
-        suggestion.submitter_username or suggestion.submitter_display_name
-    ):
-        return "id"
-    return "text"
 
 
 def event_to_edit_state(event) -> dict[str, object]:

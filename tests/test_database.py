@@ -50,6 +50,7 @@ from run4221.db.repository import (
 )
 from run4221.db.seed import seed_initial_data
 from run4221.db.session import get_engine, session_scope
+from run4221.db.suggestion_privacy import TELEGRAM, quota_tag
 from tests.seed_fixtures import sample_seed_events
 
 
@@ -81,7 +82,7 @@ def test_sqlite_connections_enable_integrity_and_contention_pragmas(tmp_path) ->
 def suggestion_payload(
     index: int = 1,
     *,
-    submitter_user_id: str | None = "42",
+    submitter_user_id: int = 42,
     submitter_is_moderator: bool = False,
 ) -> EventSuggestionCreate:
     return EventSuggestionCreate(
@@ -92,10 +93,9 @@ def suggestion_payload(
         region_tags=("eu", "de"),
         distances=("marathon",),
         note="Registration page should be checked.",
-        submitter_user_id=submitter_user_id,
-        submitter_username="runner",
-        submitter_display_name="Test Runner",
-        submitter_is_moderator=submitter_is_moderator,
+        submitter_key=(
+            TELEGRAM if submitter_is_moderator else quota_tag(submitter_user_id, "test-secret")
+        ),
     )
 
 
@@ -1270,7 +1270,7 @@ def test_database_stores_pending_event_suggestions(tmp_path) -> None:
     assert pending[0].url == "https://www.badenmarathon.de/1"
     assert pending[0].region_tags == ("eu", "de")
     assert pending[0].distances == ("marathon",)
-    assert pending[0].submitter_username == "runner"
+    assert pending[0].source == "telegram"
 
     converted = update_event_suggestion_status(
         suggestion.id,
@@ -1328,13 +1328,13 @@ def test_database_limits_total_pending_event_suggestions(tmp_path) -> None:
 
     for index in range(EVENT_SUGGESTION_MAX_PENDING_TOTAL):
         add_event_suggestion(
-            suggestion_payload(index, submitter_user_id=str(index)),
+            suggestion_payload(index, submitter_user_id=index + 1),
             database_url=url,
         )
 
     with pytest.raises(EventWriteError, match="Suggestion queue is full"):
         add_event_suggestion(
-            suggestion_payload(99, submitter_user_id="overflow"),
+            suggestion_payload(99, submitter_user_id=1000),
             database_url=url,
         )
 

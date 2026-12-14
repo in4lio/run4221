@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+from urllib.parse import urlsplit
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -17,11 +18,13 @@ from run4221.bot.keyboards import (
     remove_dialog_keyboard,
 )
 from run4221.bot.prompts import waiting_prompt
+from run4221.config import get_settings
 from run4221.db.repository import (
     EventSuggestionCreate,
     EventWriteError,
     add_event_suggestion,
 )
+from run4221.db.suggestion_privacy import TELEGRAM, quota_tag
 from run4221.events import DISTANCE_CODE_TO_KEY, DISTANCE_KEY_TO_CODE, DISTANCE_LABELS
 
 router = Router(name="suggestions")
@@ -31,7 +34,6 @@ class SuggestEventStates(StatesGroup):
     name = State()
     url = State()
     distances = State()
-    note = State()
 
 
 @router.message(Command("suggest"))
@@ -43,7 +45,10 @@ async def handle_suggest(message: Message, state: FSMContext) -> None:
             "Suggest event",
             "event name",
             example="Berlin Marathon",
-            extra=("Publication is not guaranteed.",),
+            extra=(
+                "Please omit personal details. Use a public event link.",
+                "Publication is not guaranteed.",
+            ),
         ),
         reply_markup=dialog_keyboard(),
     )
@@ -52,7 +57,6 @@ async def handle_suggest(message: Message, state: FSMContext) -> None:
 @router.message(SuggestEventStates.name, lambda message: is_cancel_text(message.text))
 @router.message(SuggestEventStates.url, lambda message: is_cancel_text(message.text))
 @router.message(SuggestEventStates.distances, lambda message: is_cancel_text(message.text))
-@router.message(SuggestEventStates.note, lambda message: is_cancel_text(message.text))
 async def handle_suggest_cancel_button(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("Cancelled.", reply_markup=remove_dialog_keyboard())
@@ -77,7 +81,7 @@ async def handle_suggest_name(message: Message, state: FSMContext) -> None:
 async def handle_suggest_url(message: Message, state: FSMContext) -> None:
     value = text_value(message)
     if not valid_url(value):
-        await message.answer("Send a full URL starting with http:// or https://.")
+        await message.answer("Send a public event URL starting with http:// or https://.")
         return
 
     await state.update_data(url=value)
@@ -87,6 +91,7 @@ async def handle_suggest_url(message: Message, state: FSMContext) -> None:
             "Suggest event",
             "distance codes",
             example="42",
+            extra=("Selecting a distance submits your suggestion.",),
         ),
         reply_markup=distance_dialog_keyboard(),
     )
@@ -100,36 +105,38 @@ async def handle_suggest_distances(message: Message, state: FSMContext) -> None:
         await message.answer(str(error))
         return
 
-    await state.update_data(distances=distances)
-    await state.set_state(SuggestEventStates.note)
-    await message.answer(
-        waiting_prompt("Suggest event", "optional note", example="-"),
-        reply_markup=dialog_keyboard("-"),
-    )
+    user = message.from_user
+    if user is None or user.id <= 0:
+        await state.clear()
+        await message.answer(
+            "Please use /suggest in a private chat with the bot.",
+            reply_markup=remove_dialog_keyboard(),
+        )
+        return
 
-
-@router.message(SuggestEventStates.note, ~F.text.startswith("/"))
-async def handle_suggest_note(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
-    submitter = submitter_from_message(message)
+    key = TELEGRAM
+    if not is_moderator_account(user.id, None):
+        key = quota_tag(user.id, get_settings().suggestion_quota_secret.get_secret_value())
     try:
         suggestion = add_event_suggestion(
             EventSuggestionCreate(
                 event_name=str(data["event_name"]),
-                url=optional_string(data.get("url")),
+                url=str(data["url"]),
                 event_date=None,
                 location=None,
                 region_tags=(),
-                distances=tuple(data.get("distances") or ()),
-                note=parse_optional_text(text_value(message)),
-                submitter_user_id=submitter["user_id"],
-                submitter_username=submitter["username"],
-                submitter_display_name=submitter["display_name"],
-                submitter_is_moderator=bool(submitter["is_moderator"]),
+                distances=distances,
+                note=None,
+                submitter_key=key,
             )
         )
     except EventWriteError as error:
-        await message.answer(f"Could not save suggestion: {escape(str(error))}")
+        await state.clear()
+        await message.answer(
+            f"Could not save suggestion: {escape(str(error))}",
+            reply_markup=remove_dialog_keyboard(),
+        )
         return
 
     await state.clear()
@@ -139,42 +146,6 @@ async def handle_suggest_note(message: Message, state: FSMContext) -> None:
         "A moderator will review it. Publication is not guaranteed.",
         reply_markup=remove_dialog_keyboard(),
     )
-
-
-def submitter_from_message(message: Message) -> dict[str, str | bool | None]:
-    user = getattr(message, "from_user", None)
-    if user is None:
-        return {
-            "user_id": None,
-            "username": None,
-            "display_name": None,
-            "is_moderator": False,
-        }
-
-    display_name = getattr(user, "full_name", None) or " ".join(
-        part
-        for part in (
-            getattr(user, "first_name", None),
-            getattr(user, "last_name", None),
-        )
-        if part
-    )
-    user_id = getattr(user, "id", None)
-    username = getattr(user, "username", None)
-    return {
-        "user_id": str(user_id or "") or None,
-        "username": username,
-        "display_name": display_name or None,
-        "is_moderator": is_moderator_account(user_id, username),
-    }
-
-
-def parse_optional_text(value: str) -> str | None:
-    value = value.strip()
-    if value in {"", "-", "unknown", "skip"}:
-        return None
-
-    return value
 
 
 def parse_distances(value: str) -> tuple[str, ...]:
@@ -222,15 +193,17 @@ def supported_distance_help() -> str:
     )
 
 
-def optional_string(value: object) -> str | None:
-    if value is None:
-        return None
-
-    return str(value)
-
-
 def valid_url(value: str) -> bool:
-    return value.startswith(("https://", "http://"))
+    try:
+        parts = urlsplit(value)
+        return (
+            parts.scheme in {"http", "https"}
+            and bool(parts.hostname)
+            and parts.username is None
+            and not any(c.isspace() for c in value)
+        )
+    except ValueError:
+        return False
 
 
 def text_value(message: Message) -> str:

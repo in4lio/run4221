@@ -619,9 +619,7 @@ def serialize_suggestion(suggestion) -> JsonObject:
         "region_tags": list(suggestion.region_tags),
         "distances": list(suggestion.distances),
         "note": suggestion.note,
-        "submitter_user_id": suggestion.submitter_user_id,
-        "submitter_username": suggestion.submitter_username,
-        "submitter_display_name": suggestion.submitter_display_name,
+        "source": suggestion.source,
     }
 
 

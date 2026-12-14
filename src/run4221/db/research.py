@@ -192,7 +192,10 @@ def find_research_queue_reference(
         if queue_kind == "suggest_event":
             ids = session.scalars(
                 select(models.EventSuggestion.id).where(
-                    models.EventSuggestion.note.contains(clean_marker)
+                    models.EventSuggestion.submitter_user_id.is_(None),
+                    models.EventSuggestion.submitter_username.is_(None),
+                    models.EventSuggestion.submitter_display_name.is_(None),
+                    models.EventSuggestion.note.contains(clean_marker),
                 )
             ).all()
             prefix = "event_suggestion"
@@ -238,13 +241,7 @@ def admit_suggestion(
     """Admit one system-authored discovery after duplicate and reserve checks."""
 
     _validate_suggestion_limit(max_pending)
-    system_suggestion = replace(
-        suggestion,
-        submitter_user_id=None,
-        submitter_username=None,
-        submitter_display_name=None,
-        submitter_is_moderator=False,
-    )
+    system_suggestion = replace(suggestion, submitter_key=None)
     validate_event_suggestion_create(system_suggestion)
     candidate_url = normalize_url(system_suggestion.url)
     if not candidate_url:

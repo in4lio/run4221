@@ -1,8 +1,18 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+from pydantic import SecretStr
+
 from run4221.bot import suggestions
 from run4221.db.repository import EventWriteError
+from run4221.db.suggestion_privacy import TELEGRAM, quota_tag
+
+
+@pytest.fixture(autouse=True)
+def fake_settings(monkeypatch):
+    settings = SimpleNamespace(suggestion_quota_secret=SecretStr("test-secret"))
+    monkeypatch.setattr(suggestions, "get_settings", lambda: settings)
 
 
 class FakeMessage:
@@ -62,9 +72,8 @@ def test_suggest_flow_stores_pending_request(monkeypatch) -> None:
     distance_keyboard = url_message.answer_kwargs[0]["reply_markup"]
     assert [button.text for button in distance_keyboard.keyboard[0]] == ["42", "21", "42,21"]
     assert [button.text for button in distance_keyboard.keyboard[1]] == ["Cancel"]
-    run(suggestions.handle_suggest_distances(FakeMessage("42", user), state))
-    final_message = FakeMessage("Please track registration opening.", user)
-    run(suggestions.handle_suggest_note(final_message, state))
+    final_message = FakeMessage("42", user)
+    run(suggestions.handle_suggest_distances(final_message, state))
 
     payload = captured["payload"]
     assert payload.event_name == "Baden Marathon"
@@ -73,10 +82,15 @@ def test_suggest_flow_stores_pending_request(monkeypatch) -> None:
     assert payload.location is None
     assert payload.region_tags == ()
     assert payload.distances == ("marathon",)
-    assert payload.note == "Please track registration opening."
-    assert payload.submitter_user_id == "42"
-    assert payload.submitter_username == "runner"
-    assert payload.submitter_is_moderator is False
+    assert payload.note is None
+    assert payload.submitter_key == quota_tag(user.id, "test-secret")
+    assert set(vars(payload)).isdisjoint(
+        {
+            "submitter_username",
+            "submitter_user_id",
+            "submitter_display_name",
+        }
+    )
     assert state.cleared
     assert final_message.answers == [
         "Suggestion submitted.\n"
@@ -112,15 +126,12 @@ def test_suggest_flow_shows_queue_limit_errors(monkeypatch) -> None:
     state.data = {
         "event_name": "Baden Marathon",
         "url": "https://www.badenmarathon.de/",
-        "distances": ("marathon",),
     }
-    message = FakeMessage("-", user)
+    message = FakeMessage("42", user)
 
-    run(suggestions.handle_suggest_note(message, state))
+    run(suggestions.handle_suggest_distances(message, state))
 
-    assert message.answers == [
-        "Could not save suggestion: You already have 3 pending suggestions."
-    ]
+    assert message.answers == ["Could not save suggestion: You already have 3 pending suggestions."]
 
 
 def test_suggest_flow_marks_moderator_suggestions(monkeypatch) -> None:
@@ -137,9 +148,29 @@ def test_suggest_flow_marks_moderator_suggestions(monkeypatch) -> None:
     state.data = {
         "event_name": "Baden Marathon",
         "url": "https://www.badenmarathon.de/",
-        "distances": ("marathon",),
     }
 
-    run(suggestions.handle_suggest_note(FakeMessage("-", user), state))
+    run(suggestions.handle_suggest_distances(FakeMessage("42", user), state))
 
-    assert captured["payload"].submitter_is_moderator is True
+    assert captured["payload"].submitter_key == TELEGRAM
+
+
+@pytest.mark.parametrize("sender", [None, SimpleNamespace(id=0)])
+def test_missing_sender_cannot_bypass_quota(sender):
+    state = FakeState()
+    message = FakeMessage("42", sender)
+    run(suggestions.handle_suggest_distances(message, state))
+    assert state.cleared
+    assert "private chat" in message.answers[0]
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://alice:secret@example.com/race", "https://[bad", "https://example.com/ my notes"],
+)
+def test_invalid_or_credentialed_url_stays_out_of_dialog_state(url):
+    state = FakeState()
+    message = FakeMessage(url)
+    run(suggestions.handle_suggest_url(message, state))
+    assert "public event URL" in message.answers[0]
+    assert not state.data

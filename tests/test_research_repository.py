@@ -60,9 +60,7 @@ def suggestion_payload(index: int, *, url: str | None = None) -> EventSuggestion
         region_tags=("eu", "de"),
         distances=("marathon",),
         note="research-run:test",
-        submitter_user_id=None,
-        submitter_username=None,
-        submitter_display_name=None,
+        submitter_key=None,
     )
 
 
@@ -177,7 +175,7 @@ def test_research_suggestion_reserves_subscriber_queue_capacity(tmp_path) -> Non
 
     capped = admit_suggestion(suggestion_payload(99), database_url=url)
     subscriber = add_event_suggestion(
-        replace(suggestion_payload(100), submitter_user_id="subscriber-100"),
+        replace(suggestion_payload(100), submitter_key="tg1:" + "a" * 32),
         database_url=url,
     )
 

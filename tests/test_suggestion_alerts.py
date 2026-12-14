@@ -72,7 +72,7 @@ def test_first_activation_skips_history_then_sends_a_private_review_card(db):
     assert "Race &amp; &lt;test&gt;" in sent["text"]
     assert "42" in sent["text"] and len(sent["text"]) < 512
     assert submitted.note not in sent["text"] and submitted.url not in sent["text"]
-    assert submitted.submitter_username not in sent["text"]
+    assert "tg1:" not in sent["text"]
     [[button]] = sent["reply_markup"].inline_keyboard
     assert button.text == "Show" and button.callback_data == suggestion_show_callback(submitted.id)
 

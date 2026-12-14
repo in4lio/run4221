@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -15,6 +15,14 @@ from run4221.db import models
 from run4221.db.bootstrap import ensure_database_schema
 from run4221.db.models import RESEARCH_DECISION_MARKER_PREFIX, utcnow
 from run4221.db.session import run_serialized_transaction, session_scope
+from run4221.db.suggestion_privacy import (
+    SEED,
+    TELEGRAM,
+    SuggestionSource,
+    clear_sender,
+    is_quota_tag,
+    suggestion_source,
+)
 from run4221.events import (
     DISTANCE_CODE_TO_KEY,
     REGION_LABELS,
@@ -95,10 +103,7 @@ class EventSuggestionCreate:
     region_tags: tuple[str, ...]
     distances: tuple[str, ...]
     note: str | None
-    submitter_user_id: str | None
-    submitter_username: str | None
-    submitter_display_name: str | None
-    submitter_is_moderator: bool = False
+    submitter_key: str | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -112,9 +117,7 @@ class EventSuggestionRecord:
     region_tags: tuple[str, ...]
     distances: tuple[str, ...]
     note: str | None
-    submitter_user_id: str | None
-    submitter_username: str | None
-    submitter_display_name: str | None
+    source: SuggestionSource
 
 
 @dataclass(frozen=True)
@@ -351,6 +354,7 @@ def add_event_from_suggestion(
 
         result = add_event_in_session(session, event, normalized_public_id)
         suggestion.status = "converted"
+        clear_sender(suggestion)
         session.flush()
         return result
 
@@ -498,6 +502,9 @@ def add_event_suggestion_in_session(
     session: Session,
     suggestion: EventSuggestionCreate,
 ) -> models.EventSuggestion:
+    key = suggestion.submitter_key
+    if key not in (None, SEED, TELEGRAM) and not is_quota_tag(key):
+        raise EventWriteError("Invalid suggestion quota tag.")
     model = models.EventSuggestion(
         event_name=suggestion.event_name.strip(),
         url=optional_text(suggestion.url),
@@ -506,9 +513,7 @@ def add_event_suggestion_in_session(
         region_tags=list(suggestion.region_tags),
         distances=list(suggestion.distances),
         note=optional_text(suggestion.note),
-        submitter_user_id=optional_text(suggestion.submitter_user_id),
-        submitter_username=optional_text(suggestion.submitter_username),
-        submitter_display_name=optional_text(suggestion.submitter_display_name),
+        submitter_user_id=key,
     )
     session.add(model)
     session.flush()
@@ -620,6 +625,8 @@ def update_event_suggestion_status(
         if model is None:
             return None
 
+        if status != "pending":
+            clear_sender(model)
         model.status = status
         session.flush()
         return event_suggestion_to_record(model)
@@ -1285,18 +1292,14 @@ def validate_event_suggestion_queue_capacity(
             f"some pending suggestions. Current limit: {EVENT_SUGGESTION_MAX_PENDING_TOTAL}."
         )
 
-    if suggestion.submitter_is_moderator:
-        return
-
-    submitter_user_id = optional_text(suggestion.submitter_user_id)
-    if submitter_user_id is None:
+    if not is_quota_tag(suggestion.submitter_key):
         return
 
     pending_for_user = len(
         session.scalars(
             select(models.EventSuggestion.id).where(
                 models.EventSuggestion.status == "pending",
-                models.EventSuggestion.submitter_user_id == submitter_user_id,
+                models.EventSuggestion.submitter_user_id == suggestion.submitter_key,
             )
         ).all()
     )
@@ -1318,9 +1321,7 @@ def event_suggestion_to_record(model: models.EventSuggestion) -> EventSuggestion
         region_tags=tuple(model.region_tags or ()),
         distances=tuple(model.distances or ()),
         note=model.note,
-        submitter_user_id=model.submitter_user_id,
-        submitter_username=model.submitter_username,
-        submitter_display_name=model.submitter_display_name,
+        source=suggestion_source(model),
     )
 
 

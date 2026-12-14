@@ -18,6 +18,7 @@ from run4221.db.repository import (
 )
 from run4221.db.seed_prompts import load_prompt_seed_dir, seed_prompt_records
 from run4221.db.session import get_engine, resolve_database_url
+from run4221.db.suggestion_privacy import SEED
 from run4221.events import DISTANCE_CODE_TO_KEY, DISTANCE_KEY_TO_CODE, normalize_tag
 
 RESET_CONFIRMATION = "RESET_SUGGESTION_BOOTSTRAP"
@@ -107,10 +108,7 @@ def suggestion_from_seed_item(item: object, *, index: int) -> EventSuggestionCre
         region_tags=parse_region_seed_value(item.get("region_tags") or item.get("tags")),
         distances=distances,
         note=seed_text(item, "note"),
-        submitter_user_id=seed_text(item, "submitter_user_id") or "seed:launch",
-        submitter_username=seed_text(item, "submitter_username") or "run4221_seed",
-        submitter_display_name=seed_text(item, "submitter_display_name") or "Run4221 seed",
-        submitter_is_moderator=bool(item.get("submitter_is_moderator", True)),
+        submitter_key=SEED,
     )
 
 

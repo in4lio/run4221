@@ -463,9 +463,7 @@ def test_suggestion_queue_formats_add_event_hint() -> None:
                 location="Karlsruhe, Germany",
                 region_tags=("eu", "de"),
                 distances=("marathon",),
-                submitter_username="runner",
-                submitter_display_name=None,
-                submitter_user_id="42",
+                source="telegram",
                 note="Please track it.",
             ),
         )
@@ -494,9 +492,7 @@ def test_researcher_suggestion_detail_escapes_and_bounds_provenance() -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username=None,
-        submitter_display_name=None,
-        submitter_user_id=None,
+        source="system",
         note=note,
     )
 
@@ -531,9 +527,7 @@ def test_researcher_detail_renders_all_captured_sources() -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username=None,
-        submitter_display_name=None,
-        submitter_user_id=None,
+        source="system",
         note="\n".join(evidence),
     )
 
@@ -549,15 +543,13 @@ def test_researcher_detail_renders_all_captured_sources() -> None:
     assert len(detail) <= 4096
 
 
-def test_subscriber_suggestion_detail_is_unchanged() -> None:
+def test_subscriber_suggestion_detail_only_shows_source_and_legacy_note() -> None:
     suggestion = SimpleNamespace(
         id=7,
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username="runner",
-        submitter_display_name=None,
-        submitter_user_id="42",
+        source="telegram",
         note="Please track it.",
     )
 
@@ -566,7 +558,7 @@ def test_subscriber_suggestion_detail_is_unchanged() -> None:
         "<b>Name</b>: Baden Marathon\n"
         "<b>URL</b>: https://www.badenmarathon.de/\n"
         "<b>Distances</b>: <u>42</u>\n"
-        "<b>From</b>: @runner\n"
+        "<b>From</b>: Telegram user\n"
         "<b>Note</b>: Please track it."
     )
 
@@ -577,9 +569,7 @@ def test_non_researcher_system_suggestion_is_not_mislabeled() -> None:
         event_name="Seeded Marathon",
         url="https://example.com/seeded",
         distances=("marathon",),
-        submitter_username=None,
-        submitter_display_name=None,
-        submitter_user_id=None,
+        source="system",
         note="Imported by the seed workflow.",
     )
 
@@ -637,9 +627,7 @@ def test_show_suggestion_callback_edits_list_message(monkeypatch) -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username="runner",
-        submitter_display_name=None,
-        submitter_user_id="42",
+        source="telegram",
         note="Please track it.",
     )
 
@@ -670,9 +658,7 @@ def test_reject_suggestion_callback_confirms_then_replaces_result(monkeypatch) -
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username="runner",
-        submitter_display_name=None,
-        submitter_user_id="42",
+        source="telegram",
         note=None,
     )
     removed_ids = []
@@ -718,9 +704,7 @@ def test_suggestion_queue_uses_stable_suggestion_ids() -> None:
                 event_name="Baden Marathon",
                 url="https://www.badenmarathon.de/",
                 distances=("marathon",),
-                submitter_username="runner",
-                submitter_display_name=None,
-                submitter_user_id="42",
+                source="telegram",
                 note=None,
             ),
         ),
@@ -858,9 +842,7 @@ def test_list_suggestions_sends_cards_like_update_list(monkeypatch) -> None:
             event_name="Baden Marathon",
             url="https://www.badenmarathon.de/",
             distances=("marathon",),
-            submitter_username="runner",
-            submitter_display_name=None,
-            submitter_user_id="42",
+            source="telegram",
             note=None,
         ),
         SimpleNamespace(
@@ -868,9 +850,7 @@ def test_list_suggestions_sends_cards_like_update_list(monkeypatch) -> None:
             event_name="Lisbon Half",
             url="https://www.lisbon-half.example/",
             distances=("half_marathon",),
-            submitter_username=None,
-            submitter_display_name="Vitaly",
-            submitter_user_id="43",
+            source="telegram",
             note="Watch this.",
         ),
     )
@@ -939,9 +919,7 @@ def test_next_suggestion_shows_oldest_pending_suggestion(monkeypatch) -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username="runner",
-        submitter_display_name=None,
-        submitter_user_id="42",
+        source="telegram",
         note="Please track it.",
     )
 
@@ -968,9 +946,7 @@ def test_apply_suggestion_starts_add_event_review(monkeypatch) -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username="runner",
-        submitter_display_name=None,
-        submitter_user_id="42",
+        source="telegram",
         note=None,
     )
     captured = {}
@@ -1379,9 +1355,7 @@ def test_suggestion_list_callback_edits_title_and_sends_cards(monkeypatch) -> No
             event_name="Baden Marathon",
             url="https://www.badenmarathon.de/",
             distances=("marathon",),
-            submitter_username="runner",
-            submitter_display_name=None,
-            submitter_user_id="42",
+            source="telegram",
             note=None,
         ),
     )
@@ -2628,9 +2602,7 @@ def test_researcher_provenance_is_repeated_in_all_confirmations() -> None:
         event_name="Baden Marathon",
         url="https://www.badenmarathon.de/",
         distances=("marathon",),
-        submitter_username=None,
-        submitter_display_name=None,
-        submitter_user_id=None,
+        source="system",
         note="\n".join(researcher_evidence()),
     )
 

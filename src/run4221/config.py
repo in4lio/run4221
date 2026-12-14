@@ -35,6 +35,7 @@ class Settings(TelegramChannelSettings):
     telegram_moderator_ids: str = ""
     telegram_moderator_usernames: str = ""
     telegram_suggestion_alert_user_id: int | None = Field(default=None, gt=0)
+    telegram_suggestion_quota_key: SecretStr | None = Field(default=None, min_length=32)
     run4221_prompt_source: Literal["file", "db"] = "file"
     run4221_prompt_dir: str = "private/prompts"
     openai_api_key: SecretStr | None = None
@@ -64,6 +65,11 @@ class Settings(TelegramChannelSettings):
         if recipient is not None and recipient not in ids:
             raise ValueError("The suggestion alert recipient must be a configured moderator.")
         return self
+
+    @property
+    def suggestion_quota_secret(self) -> SecretStr:
+        # A separate key keeps the pending limit stable across bot token rotations.
+        return self.telegram_suggestion_quota_key or self.telegram_bot_token
 
     @property
     def suggestion_alert_recipient(self) -> int | None:

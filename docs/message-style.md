@@ -218,8 +218,10 @@ The example shows the size-limited card. Without a size limit, the card starts w
 field quotes, capture details, evidence and trust, then lists supported fields and
 conflicts, and ends with the run ID.
 
-System-authored suggestions display `<b>From</b>: Researcher worker`. Suggestions from
-Telegram subscribers keep their existing submitter and note formatting.
+Verified researcher suggestions display `<b>From</b>: Researcher worker`.
+Use `Telegram user` for subscriber suggestions and `Seed list` for imported entries.
+Keep sender details and quota tags out of cards and alerts. Older suggestions can
+still display their original note.
 
 ### Input Prompt
 
@@ -246,7 +248,7 @@ Common mappings:
 - Draft confirmation, for example `/add_event` field review: reply keyboard `ok | Cancel`.
 - Distance input or distance draft confirmation: reply keyboard `42 | 21 | 42,21`, plus `ok` when confirming a draft value.
 - Optional or unknown value, for example event date or registration URL: reply keyboard `ok | - | Cancel`.
-- Optional note in `/suggest`: reply keyboard `- | Cancel`.
+- In `/suggest`, tell the user that selecting a distance submits the suggestion.
 - Finished, cancelled, or failed flow: remove the reply keyboard.
 
 Current input marker: `💬`. It marks messages that are waiting for a typed reply or

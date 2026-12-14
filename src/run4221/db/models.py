@@ -351,6 +351,7 @@ class EventSuggestion(Base):
     region_tags: Mapped[list[str]] = mapped_column(JSON, default=list)
     distances: Mapped[list[str]] = mapped_column(JSON, default=list)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Legacy column. New records use a source marker or a pending quota tag only.
     submitter_user_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     submitter_username: Mapped[str | None] = mapped_column(String(80), nullable=True)
     submitter_display_name: Mapped[str | None] = mapped_column(String(160), nullable=True)

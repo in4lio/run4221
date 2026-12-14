@@ -54,10 +54,7 @@ def test_repository_schema_creation_does_not_seed_events(tmp_path) -> None:
             region_tags=("eu", "se"),
             distances=("marathon",),
             note=None,
-            submitter_user_id="seed:launch",
-            submitter_username="run4221_seed",
-            submitter_display_name="Run4221 seed",
-            submitter_is_moderator=True,
+            submitter_key="seed:launch",
         ),
         database_url=url,
     )
@@ -77,10 +74,7 @@ def test_startup_does_not_seed_events_when_suggestion_queue_exists(tmp_path) -> 
             region_tags=("eu", "se"),
             distances=("marathon",),
             note=None,
-            submitter_user_id="seed:launch",
-            submitter_username="run4221_seed",
-            submitter_display_name="Run4221 seed",
-            submitter_is_moderator=True,
+            submitter_key="seed:launch",
         ),
         database_url=url,
     )

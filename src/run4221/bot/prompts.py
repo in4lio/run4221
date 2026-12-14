@@ -10,7 +10,6 @@ PROMPT_ARTICLES = {
     "new value": "a",
     "official event or registration URL": "an",
     "official event URL": "an",
-    "optional note": "an",
     "search term": "a",
     "suggestion number": "a",
     "update ID": "an",

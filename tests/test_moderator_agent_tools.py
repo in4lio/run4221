@@ -135,9 +135,7 @@ def suggestion_payload() -> EventSuggestionCreate:
         region_tags=("de", "eu"),
         distances=("marathon",),
         note="Please track it.",
-        submitter_user_id="42",
-        submitter_username="runner",
-        submitter_display_name="Runner",
+        submitter_key="tg1:" + "b" * 32,
     )
 
 

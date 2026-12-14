@@ -121,9 +121,21 @@ Users can follow the public stream in [@run4221](https://t.me/run4221) or on
 notifications, so a runner can subscribe to one specific race and get a direct message
 when something important changes.
 
-If an event is missing, a user can suggest it with `/suggest`. The suggestion goes into a
-review queue, where a moderator or AI-assisted workflow checks the official source,
-confirms the event details, and adds it to tracking when it looks right.
+Use `/suggest` to send the event name, a public event URL and the distance.
+Selecting a distance submits the suggestion for review. Omit personal details and
+private registration links.
+
+The queue accepts up to 30 pending suggestions, including up to three per
+non-moderator account. The bot uses the Telegram ID in memory to check moderator
+access and calculate a keyed quota tag. New suggestions store no Telegram ID,
+username or display name. Only pending suggestions from non-moderators need a tag.
+Approval or rejection clears it. At startup the bot also replaces legacy Telegram
+profiles in the queue, preserving event details and existing notes.
+
+Set `TELEGRAM_SUGGESTION_QUOTA_KEY` to a separate random secret of at least 32
+characters in the bot environment. If omitted, the bot uses its token as the HMAC
+key. Changing the active key breaks the link to existing pending suggestions.
+Rotate it when the queue is empty.
 
 The bot checks for new pending suggestions every 10 seconds. It sends a private
 Telegram card with a **Show** button to the sole production moderator. With multiple

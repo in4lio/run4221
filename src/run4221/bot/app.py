@@ -16,6 +16,7 @@ from run4221.config import get_settings
 from run4221.db.bootstrap import initialize_database
 from run4221.db.repository import initialize_suggestion_alerts
 from run4221.db.session import require_initialized_database
+from run4221.db.suggestion_privacy import minimize_legacy_senders
 from run4221.posting.scheduler import run_channel_publisher_loop
 
 
@@ -30,6 +31,11 @@ async def main() -> None:
     initialize_database(
         settings.database_url,
         seed_initial_events=settings.seed_initial_events,
+    )
+    minimize_legacy_senders(
+        database_url=settings.database_url,
+        secret=settings.suggestion_quota_secret.get_secret_value(),
+        moderator_ids=settings.moderator_ids,
     )
 
     bot = Bot(
