@@ -46,6 +46,7 @@ def chatgpt_client(callback_id: str | None) -> tuple[str, str]:
 
 CLIENT, REDIRECT = chatgpt_client(os.getenv("REVIEW_CHATGPT_CALLBACK_ID"))
 COOKIE = "__Host-review"
+FORM_MINUTES = 10
 HEADERS = {
     "Cache-Control": "no-store",
     # A browser can send Origin: null on form POSTs with "no-referrer".
@@ -187,6 +188,8 @@ async def authorize(request: Request):
 <title>Run4221 review access</title><h1>Allow ChatGPT to read pending reviews?</h1>
 <p>ChatGPT can read proposed registration changes and eligible announcement drafts
 for up to 30 days. It cannot edit events, make decisions or publish posts.</p>
+<p>Complete this step within {FORM_MINUTES} minutes of opening the page.
+If you come back later, start a new connection from ChatGPT.</p>
 <p>Continue only if you started this connection in ChatGPT. Send <code>/review_login</code>
 to <a href="https://t.me/run4221bot" target="_blank" rel="noopener">@run4221bot</a>
 in a private chat. Paste the code here within five minutes.</p>
@@ -199,16 +202,39 @@ autocomplete="one-time-code" maxlength="32"></label>
             headers=HEADERS,
         )
         page.set_cookie(
-            COOKIE, binding(nonce), max_age=600, secure=True, httponly=True, samesite="strict"
+            COOKIE,
+            binding(nonce),
+            max_age=FORM_MINUTES * 60,
+            secure=True,
+            httponly=True,
+            samesite="strict",
         )
         return page
     if request.headers.get("origin") != ISSUER or not _form(request):
-        return Response(status_code=403, headers=HEADERS)
+        return Response(
+            "Run4221 could not verify the request origin. Open Run4221 Review in ChatGPT "
+            "and select Connect in a regular browser window.",
+            status_code=403,
+            media_type="text/plain",
+            headers=HEADERS,
+        )
     form = await request.form()
     if not secrets.compare_digest(
         request.cookies.get(COOKIE, "").encode(), binding(str(form.get("nonce", ""))).encode()
     ):
-        return Response(status_code=403, headers=HEADERS)
+        return HTMLResponse(
+            f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Restart Run4221 sign-in</title><h1>This sign-in page is no longer valid</h1>
+<p>The page expires after {FORM_MINUTES} minutes. Opening another sign-in page or blocking
+cookies can also invalidate it. This request did not use your Telegram code.</p>
+<p>Open <a href="https://chatgpt.com/plugins" rel="noreferrer">ChatGPT Plugins</a>,
+choose <strong>Run4221 Review</strong> and select <strong>Connect</strong>.
+Request a new code from @run4221bot if your code is more than five minutes old.</p>
+</html>""",
+            status_code=403,
+            headers=HEADERS,
+        )
     code = grants.consent(
         request.app.state.path, str(form.get("login", "")).strip(), q["code_challenge"]
     )

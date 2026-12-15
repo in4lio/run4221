@@ -229,6 +229,19 @@ def test_invalid_consent_request_is_not_redirected(auth, bad):
     assert client.get("/authorize", params=QUERY | bad).status_code == 400
 
 
+def test_stale_browser_page_explains_reconnection_without_consuming_code(auth):
+    path, client = auth
+    old_page = login_form(client)
+    login = grants.issue_login(path)
+    client.cookies.clear()
+    denied = consent(client, login, old_page)
+    assert denied.status_code == 403
+    assert "expires after 10 minutes" in denied.text and "Connect" in denied.text
+    assert login not in denied.text and old_page not in denied.text
+    assert grants.lookup(path, "login", login)
+    assert consent(client, login, login_form(client)).status_code == 303
+
+
 def test_consent_binding_and_expiry(auth, monkeypatch):
     path, client = auth
     old = grants.issue_login(path)
