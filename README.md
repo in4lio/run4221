@@ -231,6 +231,25 @@ event confirmed in a private chat by the sole configured Telegram moderator.
 Older records without that confirmation remain with the human moderator.
 The server cannot approve, reject, send or edit anything.
 
+## Applying a reviewed registration status
+
+A trusted operator can relay one independent verdict outside MCP. Run
+`uv run python -m run4221.agent.submit_review --database data/run4221.sqlite3`
+with a JSON verdict on standard input. Supply the exact `review_id` and
+`revision`, the reviewer's `decision` (`approve`, `reject` or `human`),
+`confidence`, `checked_at` with time zone, `run_id`, `official_urls`,
+`unambiguous` and `reason`. Verify the origin of the verdict and the linked
+organizer pages before using it. The command does not fetch pages.
+
+The default run rolls back and returns a preview. Check the decision and the
+exact channel text before repeating the command with the same input and
+`--permit <preview fingerprint>`. The fingerprint detects changes. Access to
+the command and writable database must stay restricted to the operator.
+Both scores must be at least 0.90. A stale revision, uncertain evidence or a
+review older than one hour leaves the decision with the moderator.
+Rejection creates no news. Approval queues the standard post for the bot.
+Only confirmed publication updates the website.
+
 ## Public race tracker
 
 The website shows one row per active race with a confirmed publication in

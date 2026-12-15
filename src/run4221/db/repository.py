@@ -901,43 +901,54 @@ def approve_proposed_event_update(
 ) -> ProposedEventUpdateApplyResult | None:
     ensure_database_schema(database_url)
     with session_scope(database_url) as session:
-        update_model = claim_pending_proposal(session, update_id)
-        if update_model is None:
-            return None
-        if update_model.update_type != "registration_window":
-            raise EventWriteError(
-                f"Unsupported proposed update type: {update_model.update_type}"
-            )
+        return approve_proposed_event_update_in_session(
+            session, update_id, reviewer_user_id=reviewer_user_id
+        )
 
-        event_model = session.get(models.Event, update_model.event_id)
-        if event_model is None or event_model.removed_at is not None:
-            raise EventWriteError(f"Event not found: {update_model.event_id}")
-        ensure_proposal_is_current(update_model, event_model)
-        event = apply_registration_window_selected_fields_in_session(
-            session,
-            event_model,
-            dict(update_model.proposed_fields or {}),
-        )
-        channel_message = prepare_registration_news_in_session(
-            session,
-            event,
-            current_fields=dict(update_model.current_fields or {}),
-            proposed_fields=dict(update_model.proposed_fields or {}),
-        )
-        sync_event_schedules_in_session(session, event)
 
-        now = utcnow()
-        update_model.status = "applied"
-        update_model.reviewed_by_user_id = optional_text(reviewer_user_id)
-        update_model.reviewed_at = now
-        update_model.applied_at = now
-        release_pending_proposal_key(session, update_model.id)
-        session.flush()
-        return ProposedEventUpdateApplyResult(
-            update=proposed_event_update_to_record(update_model),
-            event=event,
-            channel_message=channel_message,
+def approve_proposed_event_update_in_session(
+    session: Session,
+    update_id: int,
+    *,
+    reviewer_user_id: str | None,
+) -> ProposedEventUpdateApplyResult | None:
+    update_model = claim_pending_proposal(session, update_id)
+    if update_model is None:
+        return None
+    if update_model.update_type != "registration_window":
+        raise EventWriteError(
+            f"Unsupported proposed update type: {update_model.update_type}"
         )
+
+    event_model = session.get(models.Event, update_model.event_id)
+    if event_model is None or event_model.removed_at is not None:
+        raise EventWriteError(f"Event not found: {update_model.event_id}")
+    ensure_proposal_is_current(update_model, event_model)
+    event = apply_registration_window_selected_fields_in_session(
+        session,
+        event_model,
+        dict(update_model.proposed_fields or {}),
+    )
+    channel_message = prepare_registration_news_in_session(
+        session,
+        event,
+        current_fields=dict(update_model.current_fields or {}),
+        proposed_fields=dict(update_model.proposed_fields or {}),
+    )
+    sync_event_schedules_in_session(session, event)
+
+    now = utcnow()
+    update_model.status = "applied"
+    update_model.reviewed_by_user_id = optional_text(reviewer_user_id)
+    update_model.reviewed_at = now
+    update_model.applied_at = now
+    release_pending_proposal_key(session, update_model.id)
+    session.flush()
+    return ProposedEventUpdateApplyResult(
+        update=proposed_event_update_to_record(update_model),
+        event=event,
+        channel_message=channel_message,
+    )
 
 
 def partial_apply_proposed_event_update(
@@ -1048,16 +1059,27 @@ def reject_proposed_event_update(
 ) -> ProposedEventUpdateRecord | None:
     ensure_database_schema(database_url)
     with session_scope(database_url) as session:
-        model = claim_pending_proposal(session, update_id)
-        if model is None:
-            return None
+        return reject_proposed_event_update_in_session(
+            session, update_id, reviewer_user_id=reviewer_user_id
+        )
 
-        model.status = "rejected"
-        model.reviewed_by_user_id = optional_text(reviewer_user_id)
-        model.reviewed_at = utcnow()
-        release_pending_proposal_key(session, model.id)
-        session.flush()
-        return proposed_event_update_to_record(model)
+
+def reject_proposed_event_update_in_session(
+    session: Session,
+    update_id: int,
+    *,
+    reviewer_user_id: str | None,
+) -> ProposedEventUpdateRecord | None:
+    model = claim_pending_proposal(session, update_id)
+    if model is None:
+        return None
+
+    model.status = "rejected"
+    model.reviewed_by_user_id = optional_text(reviewer_user_id)
+    model.reviewed_at = utcnow()
+    release_pending_proposal_key(session, model.id)
+    session.flush()
+    return proposed_event_update_to_record(model)
 
 
 def claim_pending_proposal(

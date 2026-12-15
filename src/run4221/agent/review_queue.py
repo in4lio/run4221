@@ -119,9 +119,20 @@ def _evidence(lines: list[str]) -> dict:
 
 def get_review(db: Path, review_id: str, revision: str) -> dict:
     rows = _read(db, review_id=review_id, start=0, count=1)
-    if not rows or _summary(rows[0])["revision"] != revision:
+    return _detail(rows[0] if rows else None, revision)
+
+
+def current_review(session, review_id: str, revision: str) -> dict:
+    """Recheck the identical projection under the executor's SQLite write lock."""
+    row = session.connection().exec_driver_sql(
+        _PENDING, {"review_id": review_id, "start": 0, "count": 1}
+    ).mappings().one_or_none()
+    return _detail(row, revision)
+
+
+def _detail(row, revision: str) -> dict:
+    if row is None or _summary(row)["revision"] != revision:
         return {"error": "missing_or_changed"}
-    row = rows[0]
     if row["window_id"] is not None and row["window_status"] != row["registration_status"]:
         return {"error": "inconsistent_window"}
     approved = {
