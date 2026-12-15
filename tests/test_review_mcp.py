@@ -6,9 +6,11 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
-from mcp import Client, StdioServerParameters
+import uvicorn
+from mcp import Client, StdioServerParameters, types
+from starlette.testclient import TestClient
 
-from run4221.agent.review_mcp import create_server
+from run4221.agent.review_mcp import create_server, main
 from run4221.agent.review_queue import get_review, list_reviews
 from run4221.db.bootstrap import initialize_database
 from run4221.db.repository import (
@@ -53,6 +55,58 @@ def proposal(url):
 
 def fetch(path, item):
     return get_review(path, item["review_id"], item["revision"])
+
+
+def test_tunnel_transport_discovers_and_reads_review_without_public_listener(db, monkeypatch):
+    path, url = db
+    proposal(url)
+    configs = []
+
+    async def capture(server):
+        configs.append(server.config)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", capture)
+    monkeypatch.setattr(sys, "argv", ["review", "--database", str(path), "--loopback-http"])
+    main()
+    [config] = configs
+    assert (config.host, config.port) == ("127.0.0.1", 8082)
+    version = "2026-07-28"
+
+    def request(method, name=None, **args):
+        params = {
+            "_meta": {
+                types.PROTOCOL_VERSION_META_KEY: version,
+                types.CLIENT_INFO_META_KEY: {"name": "review-test", "version": "1"},
+                types.CLIENT_CAPABILITIES_META_KEY: {},
+            }
+        }
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": version,
+            "Mcp-Method": method,
+        }
+        if name:
+            params.update(name=name, arguments=args)
+            headers["Mcp-Name"] = name
+        response = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        )
+        assert response.status_code == 200
+        result = response.json()["result"]
+        return json.loads(result["content"][0]["text"]) if name else result
+
+    with TestClient(config.app, base_url="http://127.0.0.1:8082") as client:
+        assert version in request("server/discover")["supportedVersions"]
+        tools = request("tools/list")["tools"]
+        assert {tool["name"] for tool in tools} == {"list_reviews", "get_review"}
+        [item] = request("tools/call", "list_reviews")["reviews"]
+        review = request(
+            "tools/call", "get_review", review_id=item["review_id"], revision=item["revision"]
+        )
+        assert review == fetch(path, item)
+        assert review["proposed"] == {"registration_status": "open"}
 
 
 def test_stdio_roundtrip_has_two_read_tools_and_no_write_or_private_data(db):

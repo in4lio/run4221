@@ -1,4 +1,4 @@
-"""Private stdio MCP server. Only the operator can select the database."""
+"""Private review MCP server. Only the operator can select the database."""
 
 import argparse
 import sqlite3
@@ -53,8 +53,23 @@ def create_server(database: Path) -> MCPServer:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
-    database = parser.parse_args().database.resolve(strict=True)
-    create_server(database).run(transport="stdio")
+    parser.add_argument(
+        "--loopback-http",
+        action="store_true",
+        help="Serve stateless MCP on 127.0.0.1:8082/mcp inside an isolated container.",
+    )
+    args = parser.parse_args()
+    server = create_server(args.database.resolve(strict=True))
+    if args.loopback_http:
+        server.run(
+            transport="streamable-http",
+            host="127.0.0.1",
+            port=8082,
+            stateless_http=True,
+            json_response=True,
+        )
+    else:
+        server.run(transport="stdio")
 
 
 if __name__ == "__main__":

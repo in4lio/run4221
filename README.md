@@ -185,16 +185,19 @@ prepared with `/channel_correction <event-id>` and follow the same preview requi
 
 ## Read-only review tools
 
-The optional MCP server runs over standard input and output. Start it from an
+The optional MCP server defaults to standard input and output. Start it from an
 MCP client with an explicit path to an initialized SQLite database.
 
 ```sh
 uv run run4221-review-mcp --database data/run4221.sqlite3
 ```
 
-Use a private client with a read-only database mount. The server does not
-open a network port or need bot or model credentials. It has no login of its
-own. Restrict access at the transport before sharing any real data.
+For a tunnel client in the same isolated container, add `--loopback-http` to
+serve stateless Streamable HTTP at `http://127.0.0.1:8082/mcp`. Wait for the
+listener before starting the tunnel client. Keep the port private and mount
+the database read-only. The MCP server needs no bot or model credentials.
+It has no login of its own. Use synthetic data until you have a separate
+authorization check for the calling user.
 
 - `list_reviews` returns up to ten pending registration proposals and eligible
   first announcements. Pass `next_offset` as `offset` to continue.
