@@ -105,6 +105,8 @@ def test_compose_keeps_bot_and_researcher_static_and_least_privileged() -> None:
 
     assert "./data:/app/data" in bot
     assert "./data:/app/data" in researcher
+    assert "./private/runtime/review-auth:/app/review-auth" in bot
+    assert "review-auth" not in researcher
     assert "private/runtime/bot.env" in bot
     assert "private/runtime/researcher.env" in researcher
     assert "target: /app/.env" in bot

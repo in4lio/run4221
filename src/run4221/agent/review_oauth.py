@@ -1,0 +1,272 @@
+"""Single-client OAuth for review reads. No bot credentials or event database here."""
+
+import argparse
+import hashlib
+import re
+import secrets
+from pathlib import Path
+from urllib.parse import urlencode
+
+import uvicorn
+from mcp.server.auth.handlers.token import TokenHandler
+from mcp.server.auth.middleware.client_auth import ClientAuthenticator
+from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken, TokenError
+from mcp.server.auth.routes import create_protected_resource_routes
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import RequestBodyLimitMiddleware
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from run4221.agent import review_access as grants
+
+ISSUER = "https://run4221.com"
+RESOURCE = ISSUER + "/mcp"
+SCOPE = "reviews:read"
+AUTH = AuthSettings(issuer_url=ISSUER, resource_server_url=RESOURCE, required_scopes=[SCOPE])
+# Pin the single supported client and its published redirect. Do not fetch caller-supplied URLs.
+CLIENT = "https://chatgpt.com/oauth/client.json"
+REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
+COOKIE = "__Host-review"
+HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'self' https://chatgpt.com"
+    ),
+}
+
+
+class ReviewVerifier:
+    def __init__(self, path: Path):
+        self.path = path
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        row = grants.lookup(self.path, "access", token)
+        if row:
+            return AccessToken(
+                token=token,
+                client_id=CLIENT,
+                subject="owner",
+                resource=RESOURCE,
+                scopes=[SCOPE],
+                expires_at=row[0],
+                claims={"iss": ISSUER},
+            )
+        return None
+
+
+class _Provider:
+    """The MCP SDK validates the grant, client, redirect URI and S256 verifier."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    async def get_client(self, client_id):
+        if client_id == CLIENT:
+            return OAuthClientInformationFull(
+                client_id=CLIENT,
+                redirect_uris=[REDIRECT],
+                scope=SCOPE,
+                token_endpoint_auth_method="none",
+            )
+
+    async def load_authorization_code(self, client, authorization_code):
+        if row := grants.lookup(self.path, "code", authorization_code):
+            return AuthorizationCode(
+                code=authorization_code,
+                client_id=CLIENT,
+                subject="owner",
+                resource=RESOURCE,
+                expires_at=row[0],
+                scopes=[SCOPE],
+                code_challenge=row[1],
+                redirect_uri=REDIRECT,
+                redirect_uri_provided_explicitly=True,
+            )
+
+    async def load_refresh_token(self, client, refresh_token):
+        if row := grants.lookup(self.path, "refresh", refresh_token):
+            return RefreshToken(
+                token=refresh_token,
+                client_id=CLIENT,
+                subject="owner",
+                expires_at=row[0],
+                scopes=[SCOPE],
+            )
+        if grants.lookup(self.path, "spent", refresh_token):
+            grants.revoke(self.path, refresh_token)
+
+    def _exchange(self, kind, secret):
+        result = grants.exchange(self.path, kind, secret)
+        if not result:
+            raise TokenError("invalid_grant")
+        access, refresh, ttl = result
+        return OAuthToken(access_token=access, refresh_token=refresh, expires_in=ttl, scope=SCOPE)
+
+    async def exchange_authorization_code(self, client, authorization_code):
+        return self._exchange("code", authorization_code.code)
+
+    async def exchange_refresh_token(self, client, refresh_token, scopes):
+        return self._exchange("refresh", refresh_token.token)
+
+
+async def metadata(request: Request):
+    return JSONResponse(
+        {
+            "issuer": ISSUER,
+            "authorization_endpoint": ISSUER + "/authorize",
+            "token_endpoint": ISSUER + "/token",
+            "revocation_endpoint": ISSUER + "/revoke",
+            "scopes_supported": [SCOPE],
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "revocation_endpoint_auth_methods_supported": ["none"],
+            "authorization_response_iss_parameter_supported": True,
+            "client_id_metadata_document_supported": True,
+        }
+    )
+
+
+def _form(request: Request) -> bool:
+    return request.headers.get("content-type", "").split(";")[0] == (
+        "application/x-www-form-urlencoded"
+    )
+
+
+async def authorize(request: Request):
+    q = request.query_params
+    expected = {
+        "client_id": CLIENT,
+        "redirect_uri": REDIRECT,
+        "response_type": "code",
+        "resource": RESOURCE,
+        "code_challenge_method": "S256",
+    }
+    if (
+        len(q.multi_items()) != len(q)
+        or any(q.get(k) != v for k, v in expected.items())
+        or q.get("scope", SCOPE) != SCOPE
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", q.get("code_challenge", ""))
+        or not 1 <= len(q.get("state", "")) <= 2048
+    ):
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=HEADERS)
+
+    # Bind this browser to this exact request without storing anonymous sessions.
+    def binding(nonce: str) -> str:
+        return hashlib.sha256(nonce.encode() + b":" + request.scope["query_string"]).hexdigest()
+
+    if request.method == "GET":
+        nonce = secrets.token_urlsafe(24)
+        page = HTMLResponse(
+            f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Run4221 review access</title><h1>Allow ChatGPT to read pending reviews?</h1>
+<p>ChatGPT can read proposed registration changes and eligible announcement drafts
+for up to 30 days. It cannot edit events, make decisions or publish posts.</p>
+<p>Continue only if you started this connection in ChatGPT. Send <code>/review_login</code>
+to <a href="https://t.me/run4221bot" target="_blank" rel="noopener">@run4221bot</a>
+in a private chat. Paste the code here within five minutes.</p>
+<form method="post"><input type="hidden" name="nonce" value="{nonce}">
+<label>One-time code <input name="login" required type="password"
+autocomplete="one-time-code" maxlength="32"></label>
+<button>Allow read access</button></form>
+<p>Close this tab to cancel. Send <code>/review_revoke</code> to the bot to disconnect.</p>
+</html>""",
+            headers=HEADERS,
+        )
+        page.set_cookie(
+            COOKIE, binding(nonce), max_age=600, secure=True, httponly=True, samesite="strict"
+        )
+        return page
+    if request.headers.get("origin") != ISSUER or not _form(request):
+        return Response(status_code=403, headers=HEADERS)
+    form = await request.form()
+    if not secrets.compare_digest(
+        request.cookies.get(COOKIE, "").encode(), binding(str(form.get("nonce", ""))).encode()
+    ):
+        return Response(status_code=403, headers=HEADERS)
+    code = grants.consent(
+        request.app.state.path, str(form.get("login", "")).strip(), q["code_challenge"]
+    )
+    if not code:
+        return Response(
+            "Code invalid or expired. Go back and request a new code from @run4221bot.",
+            status_code=403,
+            media_type="text/plain",
+            headers=HEADERS,
+        )
+    query = urlencode({"code": code, "state": q["state"], "iss": ISSUER})
+    result = RedirectResponse(REDIRECT + "?" + query, status_code=303, headers=HEADERS)
+    result.delete_cookie(COOKIE, secure=True, httponly=True, samesite="strict")
+    return result
+
+
+async def token(request: Request):
+    if not _form(request):
+        return Response(status_code=415)
+    data = await request.form()
+    if (
+        len(data.multi_items()) != len(data)
+        or data.get("client_id") != CLIENT
+        or data.get("scope", SCOPE) != SCOPE
+    ):
+        return JSONResponse({"error": "invalid_request"}, status_code=400, headers=HEADERS)
+    if request.url.path == "/revoke":
+        grants.revoke(request.app.state.path, str(data.get("token", "")))
+        return Response(headers=HEADERS)
+    if data.get("resource") != RESOURCE:
+        return JSONResponse({"error": "invalid_target"}, status_code=400, headers=HEADERS)
+    if data.get("grant_type") == "authorization_code" and not re.fullmatch(
+        r"[a-zA-Z0-9._~-]{43,128}", str(data.get("code_verifier", ""))
+    ):
+        return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=HEADERS)
+    return await request.app.state.handler.handle(request)
+
+
+def create_auth_app(path: Path):
+    grants.initialize(path)
+    app = Starlette(
+        routes=[
+            *create_protected_resource_routes(
+                resource_url=AUTH.resource_server_url,
+                authorization_servers=[AUTH.issuer_url],
+                scopes_supported=[SCOPE],
+            ),
+            Route("/.well-known/oauth-authorization-server", metadata),
+            Route("/authorize", authorize, methods=["GET", "POST"]),
+            Route("/token", token, methods=["POST"]),
+            Route("/revoke", token, methods=["POST"]),
+        ]
+    )
+    app.state.path = path
+    provider = _Provider(path)
+    app.state.handler = TokenHandler(provider, ClientAuthenticator(provider))
+    return RequestBodyLimitMiddleware(app, 8192)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument(
+        "--container-http",
+        action="store_true",
+        help="Listen in an isolated container. Publish only to the host loopback interface.",
+    )
+    args = parser.parse_args()
+    uvicorn.run(
+        create_auth_app(args.state),
+        host="0.0.0.0" if args.container_http else "127.0.0.1",
+        port=8083,
+        access_log=False,
+        proxy_headers=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

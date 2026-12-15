@@ -13,8 +13,15 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    CopyTextButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
+from run4221.agent import review_access
 from run4221.bot.auth import is_moderator_account, require_moderator
 from run4221.bot.formatting import (
     ResearcherProvenance,
@@ -337,6 +344,41 @@ EDIT_FIELD_ALIASES = {
     "close at": "registration_close_at",
     "close date": "registration_close_at",
 }
+
+
+@router.message(Command("review_login", "review_revoke"))
+async def handle_review_access(message: Message, command: CommandObject) -> None:
+    settings = get_settings()
+    user = message.from_user
+    if (
+        user is None
+        or user.is_bot
+        or message.chat.type != "private"
+        or message.chat.id != user.id
+        or settings.moderator_ids != (user.id,)
+        or settings.review_auth_db is None
+        or message.forward_origin is not None
+    ):
+        return
+    if command.command == "review_revoke":
+        review_access.revoke(settings.review_auth_db)
+        await message.answer("ChatGPT review access revoked. All login codes are invalid.")
+        return
+    code = review_access.issue_login(settings.review_auth_db)
+    await message.answer(
+        "<b>ChatGPT review access</b>\n\n"
+        f"<code>{code}</code>\n\n"
+        "Paste this code only on https://run4221.com/authorize within five minutes. "
+        "Do not send it to anyone or paste it into ChatGPT. "
+        "This grants read access to pending reviews for up to 30 days. "
+        "Use /review_revoke to disconnect.",
+        protect_content=True,
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Copy code", copy_text=CopyTextButton(text=code))]
+            ]
+        ),
+    )
 
 
 @router.message(Command("cancel"))

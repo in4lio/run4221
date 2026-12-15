@@ -66,7 +66,9 @@ def test_tunnel_transport_discovers_and_reads_review_without_public_listener(db,
         configs.append(server.config)
 
     monkeypatch.setattr(uvicorn.Server, "serve", capture)
-    monkeypatch.setattr(sys, "argv", ["review", "--database", str(path), "--loopback-http"])
+    monkeypatch.setattr(
+        sys, "argv", ["review", "--database", str(path), "--loopback-http", "--synthetic"]
+    )
     main()
     [config] = configs
     assert (config.host, config.port) == ("127.0.0.1", 8082)

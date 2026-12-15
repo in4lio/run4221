@@ -192,12 +192,27 @@ MCP client with an explicit path to an initialized SQLite database.
 uv run run4221-review-mcp --database data/run4221.sqlite3
 ```
 
-For a tunnel client in the same isolated container, add `--loopback-http` to
+For a tunnel client in the same isolated container, add `--loopback-http`
+and `--auth-state /auth/reviews.sqlite3` to
 serve stateless Streamable HTTP at `http://127.0.0.1:8082/mcp`. Wait for the
 listener before starting the tunnel client. Keep the port private and mount
-the database read-only. The MCP server needs no bot or model credentials.
-It has no login of its own. Use synthetic data until you have a separate
-authorization check for the calling user.
+both database directories read-only. The MCP server needs no bot or model
+credentials. For isolated tests on synthetic data only, replace
+`--auth-state /auth/reviews.sqlite3` with `--synthetic` to disable authentication.
+
+The optional authorization service is specific to the Run4221 domain and the
+ChatGPT OAuth client. Run `python -m run4221.agent.review_oauth --state
+/auth/reviews.sqlite3` with a dedicated writable state directory. It needs no
+event data. Serve only its discovery, authorization, token and revocation
+routes over HTTPS. Keep `/mcp` behind the tunnel. Configure `REVIEW_AUTH_DB` in
+the bot to point to the same authorization database. Leave it unset to disable
+the private login commands.
+
+The sole configured moderator can request a five-minute, single-use code with
+`/review_login` in a private bot chat. Enter it only on the Run4221 consent
+page opened by ChatGPT. Access is limited to `reviews:read` for up to 30 days.
+A new approval replaces the previous session. Use `/review_revoke` to cancel
+pending codes and disconnect immediately. Revoke before changing moderators.
 
 - `list_reviews` returns up to ten pending registration proposals and eligible
   first announcements. Pass `next_offset` as `offset` to continue.

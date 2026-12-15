@@ -13,6 +13,7 @@ services:
         bind:
           create_host_path: false
       - ./data:/app/data
+      - ./private/runtime/review-auth:/app/review-auth
       - ./private/prompts:/app/private/prompts:ro
     healthcheck:
       test: ["CMD", "uv", "run", "python", "-m", "run4221.health"]

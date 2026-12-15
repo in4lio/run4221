@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
@@ -36,6 +37,7 @@ class Settings(TelegramChannelSettings):
     telegram_moderator_usernames: str = ""
     telegram_suggestion_alert_user_id: int | None = Field(default=None, gt=0)
     telegram_suggestion_quota_key: SecretStr | None = Field(default=None, min_length=32)
+    review_auth_db: Path | None = None
     run4221_prompt_source: Literal["file", "db"] = "file"
     run4221_prompt_dir: str = "private/prompts"
     openai_api_key: SecretStr | None = None
