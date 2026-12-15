@@ -17,38 +17,28 @@ from urllib.parse import urlsplit
 # In particular, do not read editable event details or moderation queue payloads.
 POSTS = """
 WITH public AS (
-    SELECT m.event_id, m.message_type, m.text, m.registration_window_id,
+    SELECT m.event_id, m.text, r.status AS window_status,
+           r.registration_open_at, r.registration_close_at,
            m.telegram_message_id, m.published_at, e.public_id,
            row_number() OVER (
                PARTITION BY e.id ORDER BY m.published_at DESC, m.id DESC
            ) AS position
     FROM channel_messages m JOIN events e ON e.id = m.event_id
+    JOIN published_registrations r ON r.message_id = m.id
     WHERE m.status = 'published' AND m.target_chat_id = '@run4221'
       AND m.published_at IS NOT NULL AND e.removed_at IS NULL
       AND m.created_at >= e.created_at
 )
-SELECT p.*, w.status AS window_status, w.registration_open_at, w.registration_close_at,
+SELECT p.*,
        (SELECT c.name FROM event_collection_members AS cm
         JOIN event_collections AS c ON c.slug = cm.collection_slug
         WHERE cm.event_id = p.event_id AND c.active
         ORDER BY cm.sort_order, c.slug LIMIT 1) AS series
 FROM public p
-LEFT JOIN registration_windows w
-       ON w.id = p.registration_window_id AND w.event_id = p.event_id
-      AND w.approved_at <= p.published_at
 WHERE p.position = 1
 ORDER BY p.published_at DESC, p.telegram_message_id DESC, p.public_id
 """
 
-STATUS = {
-    "registration_open": "open",
-    "opens_today": "open",
-    "opens_tomorrow": "announced",
-    "registration_date_discovered": "announced",
-    "registration_closed": "closed",
-    "sold_out": "sold_out",
-    "waitlist": "waitlist",
-}
 DISTANCE = {"Marathon": 42.2, "Half marathon": 21.1}
 
 
@@ -74,10 +64,10 @@ def iso_time(value: str | None) -> str | None:
         return None
 
 
-def public_race(post: sqlite3.Row, subseries: dict, previous: dict | None) -> dict:
+def public_race(post: sqlite3.Row, subseries: dict) -> dict:
     """Read the fixed public template, including older two-day announcements."""
     message = post["text"]
-    header, _, update = message.partition("\n\n")
+    header, _, _ = message.partition("\n\n")
     name, distance, *details = header.splitlines()
     if not name.startswith("<b>") or not name.endswith("</b>") or not details:
         raise ValueError("Unrecognized public event header")
@@ -96,28 +86,9 @@ def public_race(post: sqlite3.Row, subseries: dict, previous: dict | None) -> di
     if series == "SuperHalfs":
         series = subseries.get(post["public_id"], series)
 
-    kind = post["message_type"]
-    status = STATUS.get(kind, post["window_status"] or "unknown")
+    status = post["window_status"]
     opened = iso_time(post["registration_open_at"])
     closed = iso_time(post["registration_close_at"])
-    # A window can be replaced while its successor is still awaiting publication.
-    if previous and previous["dates"] == dates and not post["window_status"]:
-        if kind in {"correction", "registration_updated", "closes_tomorrow"}:
-            status = previous["status"]
-            opened, closed = previous["openAt"], previous["closeAt"]
-    lines = update.split("\n\n", 1)[0].splitlines()[1:]
-    for line in lines:
-        if line.startswith("Registration opens: "):
-            opened = iso_time(line.removeprefix("Registration opens: "))
-        elif line.startswith("Registration closes: "):
-            closed = iso_time(line.removeprefix("Registration closes: "))
-        elif kind in {"registration_date_discovered", "opens_tomorrow", "opens_today"}:
-            opened = iso_time(line) or opened
-        elif kind in {"registration_closed", "closes_tomorrow"}:
-            closed = iso_time(line) or closed
-    if kind == "closes_tomorrow" and status in {"announced", "unknown"}:
-        status = "open"
-
     return {
         "id": post["public_id"],
         "msg": post["telegram_message_id"],
@@ -144,14 +115,8 @@ def snapshot(database: Path, subseries: dict, previous: list[dict]) -> list[dict
     races = []
     for post in posts:
         old = known.get(post["public_id"])
-        if old and (old["msg"], old["stamp"]) == (
-            post["telegram_message_id"],
-            post["published_at"],
-        ):
-            races.append(old)
-            continue
         try:
-            races.append(public_race(post, subseries, old))
+            races.append(public_race(post, subseries))
         except ValueError:
             logging.warning("Invalid public template for message %s", post["telegram_message_id"])
             if old:

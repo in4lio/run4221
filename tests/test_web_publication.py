@@ -102,6 +102,10 @@ def test_reminders_keep_public_date_range_and_reject_unsafe_links(catalog):
                published_at=?, text=?, target_chat_id='@other' WHERE id=?""",
             (datetime.now(UTC).replace(tzinfo=None).isoformat(" "), text, draft.id),
         )
+        conn.execute(
+            "INSERT INTO published_registrations (message_id, status) VALUES (?, 'open')",
+            (draft.id,),
+        )
         conn.commit()
         assert not snapshot(db, {}, [])
         conn.execute(
@@ -122,3 +126,144 @@ def test_read_failure_preserves_working_site(tmp_path):
         publish(missing, tmp_path, {})
     assert feed.read_text() == "[]"
     assert not missing.exists()
+
+
+def _approved_calendar(tmp_path):
+    db = tmp_path / "calendar.sqlite3"
+    url = f"sqlite:///{db}"
+    initialize_database(url, seed_initial_events=False)
+    event = add_event(event_payload(), database_url=url)
+    ids = {m.message_type: m.id for m in list_channel_messages(database_url=url)}
+    announcement = ids["event_announced"]
+    approve_channel_message(announcement, reviewer_user_id="42", database_url=url)
+    asyncio.run(publish_channel_message(FakeBot(), announcement, database_url=url))
+    return db, url, event, ids
+
+
+def _check_registration(db, expected):
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "select e.registration_status,w.status from events e "
+            "join registration_windows w on w.event_id=e.id"
+        ).fetchone() == (expected, expected)
+    [race] = snapshot(db, {}, [])
+    assert race["status"] == expected
+    return race
+
+
+def test_confirmed_schedule_changes_db_and_public_snapshot_together(tmp_path):
+    db, url, event, ids = _approved_calendar(tmp_path)
+    for kind, hour, day, expected in (
+        ("opens_tomorrow", 8, 9, "announced"),
+        ("opens_today", 8, 10, "open"),
+        ("closes_tomorrow", 16, 19, "open"),
+        ("registration_closed", 16, 20, "closed"),
+    ):
+        now = datetime(2099, 9, day, hour, tzinfo=UTC)
+        result = asyncio.run(
+            publish_channel_message(FakeBot(), ids[kind], database_url=url, now=now)
+        )
+        assert result.status == "published"
+        race = _check_registration(db, expected)
+        if expected == "open":
+            assert race["closeAt"] == event.registration_close_at
+
+
+def test_calendar_timeout_waits_for_confirmation_and_does_not_infer_status(tmp_path, monkeypatch):
+    from run4221.posting import ledger
+
+    db, url, _, ids = _approved_calendar(tmp_path)
+    opening = ids["opens_today"]
+    now = datetime(2099, 9, 10, 8, tzinfo=UTC)
+    result = asyncio.run(
+        publish_channel_message(FakeBot(error=TimeoutError()), opening, database_url=url, now=now)
+    )
+    assert result.status == "ambiguous"
+    _check_registration(db, "announced")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(ledger, "datetime", Clock)
+    reconcile_ambiguous_channel_message(
+        opening, reviewer_user_id="42", decision="published", database_url=url
+    )
+    _check_registration(db, "open")
+
+
+def test_scheduled_messages_cannot_announce_unreviewed_race_or_send_stale_open(tmp_path):
+    db = tmp_path / "unpublished.sqlite3"
+    url = f"sqlite:///{db}"
+    initialize_database(url, seed_initial_events=False)
+    add_event(event_payload(), database_url=url)
+    ids = {m.message_type: m.id for m in list_channel_messages(database_url=url)}
+    bot = FakeBot()
+    asyncio.run(
+        publish_channel_message(
+            bot, ids["opens_tomorrow"], database_url=url, now=datetime(2099, 9, 9, 8, tzinfo=UTC)
+        )
+    )
+    assert not bot.sent and not snapshot(db, {}, [])
+    approve_channel_message(ids["event_announced"], reviewer_user_id="42", database_url=url)
+    asyncio.run(publish_channel_message(FakeBot(), ids["event_announced"], database_url=url))
+    asyncio.run(
+        publish_channel_message(
+            bot, ids["opens_today"], database_url=url, now=datetime(2099, 9, 20, 17, tzinfo=UTC)
+        )
+    )
+    assert not bot.sent
+    _check_registration(db, "announced")
+
+
+def test_backfill_latest_calendar_post_once_without_republishing(tmp_path):
+    from run4221.posting.ledger import backfill_public_registrations
+
+    db, url, _, ids = _approved_calendar(tmp_path)
+    with closing(sqlite3.connect(db)) as c:
+        c.execute("delete from published_registrations")
+        c.execute(
+            "update channel_messages set status='published', published_at=scheduled_for,"
+            "telegram_message_id=456 where id=?",
+            (ids["opens_today"],),
+        )
+        c.commit()
+    assert backfill_public_registrations(database_url=url) == 1
+    assert backfill_public_registrations(database_url=url) == 0
+    assert _check_registration(db, "open")["msg"] == 456
+
+
+def test_calendar_publish_keeps_real_check_due_even_after_status_change(tmp_path):
+    from run4221.db.research_schedule import claim_scheduled_check
+
+    db, url, _, ids = _approved_calendar(tmp_path)
+    for kind, hour, day, reason in (
+        ("opens_today", 8, 10, "opening"),
+        ("registration_closed", 16, 20, "closing"),
+    ):
+        now = datetime(2099, 9, day, hour, tzinfo=UTC)
+        asyncio.run(publish_channel_message(FakeBot(), ids[kind], database_url=url, now=now))
+        options = dict(database_url=url, daily_limit=1, now=now, include_regular=False)
+        assert claim_scheduled_check(**options).reason == reason
+        assert claim_scheduled_check(**options) is None
+
+
+def test_published_snapshot_survives_rebuild_with_unpublished_edit(catalog):
+    db, url, event, draft = catalog
+    approve_channel_message(draft.id, reviewer_user_id="42", database_url=url)
+    asyncio.run(publish_channel_message(FakeBot(), draft.id, database_url=url))
+    [original] = snapshot(db, {}, [])
+    proposal = create_proposed_event_update(
+        ProposedEventUpdateCreate(
+            event_id=event.id,
+            update_type="registration_window",
+            current_fields={"registration_status": "open"},
+            proposed_fields={"registration_status": "sold_out"},
+            evidence=("Confirmed by organizer.",),
+            confidence=0.98,
+        ),
+        database_url=url,
+    )
+    approve_proposed_event_update(proposal.id, reviewer_user_id="42", database_url=url)
+    assert snapshot(db, {}, []) == [original]

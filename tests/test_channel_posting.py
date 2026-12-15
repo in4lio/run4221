@@ -378,6 +378,9 @@ def test_due_reminder_survives_sync_and_publishes_once_in_cycle(tmp_path) -> Non
     initialize_database(url, seed_initial_events=False)
     event = add_event(event_payload(), database_url=url)
     bot = FakeBot()
+    draft = list_channel_messages(status="pending_review", database_url=url)[0]
+    approve_channel_message(draft.id, reviewer_user_id="42", database_url=url)
+    asyncio.run(publish_channel_message(FakeBot(), draft.id, database_url=url))
     due = datetime(2099, 9, 9, 8, tzinfo=UTC)
 
     asyncio.run(run_channel_publisher_cycle(bot, database_url=url, now=due))

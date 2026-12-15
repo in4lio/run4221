@@ -280,6 +280,7 @@ def reconcile_ambiguous_channel_message(
         else:
             row.status = "published"
             row.published_at = datetime.now(UTC)
+            _record_public_registration(session, row)
         session.flush()
         return channel_message_to_record(row)
 
@@ -553,6 +554,11 @@ def claim_channel_message(
         )
         if not eligible:
             return channel_message_to_record(row)
+        if row.scheduled_for is not None and not _schedule_is_current(session, row, claim_time):
+            row.status = "cancelled"
+            row.failure_reason = "Registration schedule expired or was superseded."
+            session.flush()
+            return channel_message_to_record(row)
         row.status = "publishing"
         row.attempt_count += 1
         session.flush()
@@ -566,12 +572,14 @@ def mark_channel_message_published(
     *,
     telegram_message_id: int,
     database_url: str | None = None,
+    now: datetime | None = None,
 ) -> ChannelMessageRecord | None:
     return _finish_message(
         message_id,
         status="published",
         telegram_message_id=telegram_message_id,
         database_url=database_url,
+        now=now,
     )
 
 
@@ -659,19 +667,141 @@ def _finish_message(
     status: str,
     telegram_message_id: int,
     database_url: str | None,
+    now: datetime | None = None,
 ) -> ChannelMessageRecord | None:
     ensure_database_schema(database_url)
-    with session_scope(database_url) as session:
+
+    def finish(session: Session) -> ChannelMessageRecord | None:
         row = session.get(models.ChannelMessage, message_id)
         if row is None:
             return None
         if row.status in {"publishing", "ambiguous"}:
             row.status = status
             row.telegram_message_id = telegram_message_id
-            row.published_at = datetime.now(UTC)
+            row.published_at = _as_utc(now or datetime.now(UTC))
             row.next_attempt_at = None
+            _record_public_registration(session, row)
             session.flush()
         return channel_message_to_record(row)
+
+    return run_serialized_transaction(finish, database_url=database_url)
+
+
+def _schedule_is_current(session: Session, row: models.ChannelMessage, now: datetime) -> bool:
+    """Only remind for an already public race, on the approved calendar."""
+    if row.target_chat_id != target_channel_id() or row.registration_window_id is None:
+        return False
+    model = session.get(models.Event, row.event_id)
+    if model is None or model.removed_at or row.scheduled_for is None:
+        return False
+    window = session.get(models.RegistrationWindow, row.registration_window_id)
+    if (
+        window is None
+        or window.approved_at is None
+        or window.event_id != model.id
+        or window.event_edition_id != model.current_edition_id
+        or window.id != _current_window_id(session, model.id)
+        or window.status != model.registration_status
+    ):
+        return False
+    event = _event_to_domain(model)
+    schedule = _schedule_times(event)
+    due = _as_utc(row.scheduled_for)
+    if schedule.get(row.message_type) != due or not due <= now < due + timedelta(days=1):
+        return False
+    closing = schedule.get("registration_closed")
+    if row.message_type == "opens_today" and closing is not None and closing <= now:
+        return False
+    earlier = session.scalar(
+        select(models.ChannelMessage.id)
+        .where(
+            models.ChannelMessage.event_id == row.event_id,
+            models.ChannelMessage.id != row.id,
+            models.ChannelMessage.target_chat_id == row.target_chat_id,
+            models.ChannelMessage.status == "published",
+            models.ChannelMessage.created_at >= model.created_at,
+            models.ChannelMessage.published_at <= now,
+        )
+        .limit(1)
+    )
+    return earlier is not None
+
+
+def _record_public_registration(session: Session, row: models.ChannelMessage) -> bool:
+    """Publish a snapshot and apply a due transition in the same transaction."""
+    if row.published_at is None or row.target_chat_id != target_channel_id():
+        return False
+    event = session.get(models.Event, row.event_id)
+    if event is None or event.removed_at or _as_utc(row.created_at) < _as_utc(event.created_at):
+        return False
+    if session.get(models.PublishedRegistration, row.id):
+        return False
+    window = (
+        session.get(models.RegistrationWindow, row.registration_window_id)
+        if row.registration_window_id is not None
+        else None
+    )
+    at = _as_utc(row.published_at)
+    if window and (
+        window.event_id != event.id
+        or window.approved_at is None
+        or _as_utc(window.approved_at) > at
+        or window.id != _current_window_id(session, event.id)
+    ):
+        return False
+    if row.scheduled_for is not None:
+        if not _schedule_is_current(session, row, at):
+            return False
+        transition = {"opens_today": "open", "registration_closed": "closed"}.get(row.message_type)
+        if transition and window:
+            event.registration_status = window.status = transition
+    session.add(
+        models.PublishedRegistration(
+            message_id=row.id,
+            status=window.status if window else "unknown",
+            registration_open_at=window.registration_open_at if window else None,
+            registration_close_at=window.registration_close_at if window else None,
+        )
+    )
+    return True
+
+
+def backfill_public_registrations(*, database_url: str) -> int:
+    """Seed only the latest confirmed post per race, never replay older transitions."""
+    ensure_database_schema(database_url)
+
+    def backfill(session: Session) -> int:
+        latest = (
+            select(
+                models.ChannelMessage.id,
+                func.row_number()
+                .over(
+                    partition_by=models.ChannelMessage.event_id,
+                    order_by=(
+                        models.ChannelMessage.published_at.desc(),
+                        models.ChannelMessage.id.desc(),
+                    ),
+                )
+                .label("position"),
+            )
+            .where(
+                models.ChannelMessage.target_chat_id == target_channel_id(),
+                models.ChannelMessage.status == "published",
+                models.ChannelMessage.published_at.is_not(None),
+            )
+            .subquery()
+        )
+        rows = session.scalars(
+            select(models.ChannelMessage)
+            .join(latest, latest.c.id == models.ChannelMessage.id)
+            .where(
+                latest.c.position == 1,
+                ~latest.c.id.in_(select(models.PublishedRegistration.message_id)),
+            )
+        ).all()
+        return sum(_record_public_registration(session, row) for row in rows)
+
+    return run_serialized_transaction(backfill, database_url=database_url)
 
 
 def _upsert_message(
@@ -895,7 +1025,9 @@ def _registration_update_lines(
 
 def _schedule_times(event: TrackedEvent) -> dict[str, datetime]:
     result: dict[str, datetime] = {}
-    if event.registration_status in {"unknown", "announced"}:
+    if event.registration_status in {"unknown", "announced"} and (
+        event.registration_open_precision not in {"estimated", "month_only"}
+    ):
         opened = _parse_event_time(event.registration_open_at, event.timezone, close=False)
         if opened is not None:
             result["opens_tomorrow"] = _previous_local_day(opened, event.timezone)

@@ -196,12 +196,17 @@ the latest public post timestamp in this browser's local storage. Races with
 newer posts appear in pale yellow until the next page load. Clearing filters
 keeps highlighting on. Turning off highlighting removes the saved timestamp.
 
-`web/publish.py` reads the SQLite ledger in read-only mode. It uses the published
-message and its approved registration window, so pending edits and failed sends
-stay out of the list. The publisher checks for changes every 30 seconds and
+`web/publish.py` reads the SQLite ledger in read-only mode. On confirmed delivery
+the bot freezes the public registration status and dates in the same transaction
+as the message. An approved calendar opening or closing sets the tracked event and
+its current window to the published status. The organizer check remains due.
+Advance reminders leave the status unchanged. Pending edits, expired reminders
+and failed sends stay out of the list. The publisher checks every 30 seconds and
 atomically replaces the public JSON file. Visible tabs check on the same interval
 and when you return to the tab. This works for posts made through the bot.
 
+For an existing database, start the updated posting bot before the web publisher.
+It imports the latest confirmed post per race without sending messages again.
 Preview a local database with published messages using Python 3.12 or newer.
 Serve only the generated directory.
 

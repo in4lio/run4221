@@ -59,6 +59,7 @@ async def publish_channel_message(
         message_id,
         telegram_message_id=sent.message_id,
         database_url=database_url,
+        now=now,
     )
 
 

@@ -276,6 +276,17 @@ class ChannelMessage(Base):
     )
 
 
+class PublishedRegistration(Base):
+    """Public registration data frozen when a channel delivery is confirmed."""
+
+    __tablename__ = "published_registrations"
+
+    message_id: Mapped[int] = mapped_column(ForeignKey("channel_messages.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(40))
+    registration_open_at: Mapped[str | None] = mapped_column(String(40))
+    registration_close_at: Mapped[str | None] = mapped_column(String(40))
+
+
 class ChannelMessageReconciliation(Base):
     __tablename__ = "channel_message_reconciliations"
 

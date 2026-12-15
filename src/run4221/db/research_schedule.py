@@ -98,6 +98,24 @@ def _next_check(
     if remaining <= 0:
         return None
 
+    # A scheduled post can win the race with this worker. Keep the approved
+    # boundary eligible for a real source check, without charging it twice.
+    published = {
+        (message.event_id, message.registration_window_id, message.message_type)
+        for message in session.scalars(
+            select(models.ChannelMessage)
+            .join(
+                models.PublishedRegistration,
+                models.PublishedRegistration.message_id == models.ChannelMessage.id,
+            )
+            .where(
+                models.ChannelMessage.status == "published",
+                models.ChannelMessage.message_type.in_(("opens_today", "registration_closed")),
+                models.ChannelMessage.scheduled_for >= cutoff,
+                models.ChannelMessage.scheduled_for <= now,
+            )
+        )
+    }
     query = base_event_query().where(models.Event.status == "monitoring")
     if event_public_id is not None:
         query = query.where(models.Event.public_id == event_public_id)
@@ -119,6 +137,16 @@ def _next_check(
         )
         last = max(last, latest.get(event.id, last))
         checks = registration_checks(event)
+        window = current_domain_registration_window(event)
+        if window:
+            for kind, status, value, hour, reason in (
+                ("opens_today", "open", window.registration_open_at, 9, "opening"),
+                ("registration_closed", "closed", window.registration_close_at, 20, "closing"),
+            ):
+                if event.registration_status == status and (event.id, window.id, kind) in published:
+                    boundary = _check_time(value, event.timezone, hour=hour)
+                    if boundary is not None and boundary <= now:
+                        checks[boundary] = reason
         upcoming = [stamp for stamp in checks if now < stamp < midnight + DAY]
         reserved += len(upcoming)
         # One fetch after both boundaries covers the most recent transition.

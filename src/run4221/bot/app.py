@@ -17,6 +17,7 @@ from run4221.db.bootstrap import initialize_database
 from run4221.db.repository import initialize_suggestion_alerts
 from run4221.db.session import require_initialized_database
 from run4221.db.suggestion_privacy import minimize_legacy_senders
+from run4221.posting.ledger import backfill_public_registrations
 from run4221.posting.scheduler import run_channel_publisher_loop
 
 
@@ -61,6 +62,7 @@ async def main() -> None:
             )
         )
     if settings.telegram_channel_posting_enabled:
+        backfill_public_registrations(database_url=settings.database_url)
         tasks.append(
             asyncio.create_task(
                 run_channel_publisher_loop(
