@@ -25,11 +25,11 @@ from run4221.db.repository import (
     reject_proposed_event_update_in_session,
 )
 from run4221.db.session import require_initialized_database, run_serialized_transaction
+from run4221.events import TrackedEvent
 from run4221.posting.ledger import current_registration_window_id_in_session, target_channel_id
 from run4221.posting.templates import render_channel_message
 
 MIN_CONFIDENCE = 0.90
-ACTOR = "agent:astra"
 CHANNEL = "@run4221"
 NEWS = {
     "open": "registration_open",
@@ -39,18 +39,49 @@ NEWS = {
 }
 
 
-class Verdict(BaseModel):
+class Assessment(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    review_id: str = Field(pattern=r"^update:[1-9][0-9]{0,17}$")
-    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
     decision: Literal["approve", "reject", "human"]
     confidence: float = Field(ge=0, le=1)
-    checked_at: AwareDatetime
-    run_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
     official_urls: list[str] = Field(max_length=5)
     unambiguous: bool
     reason: str = Field(min_length=1, max_length=600)
+
+
+class Verdict(Assessment):
+    review_id: str = Field(pattern=r"^update:[1-9][0-9]{0,17}$")
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    checked_at: AwareDatetime
+    run_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+
+
+def approval_preview(item: dict) -> str | None:
+    """Render only the status proposal in the exact snapshot read by the moderator."""
+    proposed = item.get("proposed", {})
+    if set(proposed) != {"registration_status"} or proposed["registration_status"] not in NEWS:
+        return None
+    race = item["race"]
+    approved = item["approved"]
+    event = TrackedEvent(
+        id=item["event_id"],
+        public_id=item["event_id"],
+        legacy_ids=(),
+        search_keywords=(),
+        regions=(),
+        collections=(),
+        name=race["name"],
+        city=race["city"],
+        country=race["country"],
+        timezone=race["timezone"],
+        distances=tuple(race["distances"]),
+        event_date=approved["event_date"],
+        registration_status=proposed["registration_status"],
+        official_url=race["official_url"],
+        registration_url=approved["registration_url"],
+        registration_close_at=approved["registration_close_at"],
+    )
+    return render_channel_message(NEWS[event.registration_status], event)
 
 
 class ManualReview(Exception):
@@ -115,7 +146,7 @@ def _check(session: Session, verdict: Verdict) -> models.ProposedEventUpdate:
     return update
 
 
-def _review(session: Session, verdict: Verdict) -> dict:
+def _review(session: Session, verdict: Verdict, *, actor: str) -> dict:
     update = _check(session, verdict)
     result = {
         "review_id": verdict.review_id,
@@ -125,7 +156,7 @@ def _review(session: Session, verdict: Verdict) -> dict:
         "reviewer": verdict.confidence,
     }
     if verdict.decision == "reject":
-        if not reject_proposed_event_update_in_session(session, update.id, reviewer_user_id=ACTOR):
+        if not reject_proposed_event_update_in_session(session, update.id, reviewer_user_id=actor):
             raise ManualReview("lost_claim")
     else:
         message = models.ChannelMessage
@@ -169,7 +200,7 @@ def _review(session: Session, verdict: Verdict) -> dict:
         if last != update.current_fields["registration_status"]:
             raise ManualReview("unconfirmed_baseline")
         applied = approve_proposed_event_update_in_session(
-            session, update.id, reviewer_user_id=ACTOR
+            session, update.id, reviewer_user_id=actor
         )
         if not applied or not applied.channel_message:
             raise ManualReview("missing_draft")
@@ -192,10 +223,10 @@ def _review(session: Session, verdict: Verdict) -> dict:
         ):
             raise ManualReview("unsafe_draft")
         draft.status = "pending"
-        draft.approved_by_user_id = ACTOR
+        draft.approved_by_user_id = actor
         result.update(draft=draft.text, channel=CHANNEL)
     # Bind the execution receipt to the reviewed inputs and exact public copy.
-    receipt = {**verdict.model_dump(mode="json"), **result, "actor": ACTOR}
+    receipt = {**verdict.model_dump(mode="json"), **result, "actor": actor}
     fingerprint = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
     receipt.pop("draft", None)
     receipt["fingerprint"] = fingerprint
@@ -213,11 +244,11 @@ def submit_review(database: Path, verdict: Verdict, *, permit: str | None = None
 
     def operation(session: Session):
         transaction = session.begin_nested()
-        result = _review(session, verdict)
+        result = _review(session, verdict, actor="agent:astra")
         if permit is None:
             transaction.rollback()
             return {**result, "status": "preview"}
-        if permit != result["fingerprint"]:
+        elif permit != result["fingerprint"]:
             raise ManualReview("preview_changed")
         transaction.commit()
         return {**result, "status": "queued" if verdict.decision == "approve" else "rejected"}
@@ -226,6 +257,42 @@ def submit_review(database: Path, verdict: Verdict, *, permit: str | None = None
         return run_serialized_transaction(operation, database_url=url)
     except ManualReview as exc:
         return {"status": "human", "reason": str(exc)}
+
+
+def submit_moderated_review(database: Path, verdict: Verdict, *, approved_preview: str) -> dict:
+    """Only for the authenticated moderator, after the server has matched the preview."""
+    url = f"sqlite:///{database.resolve(strict=True)}"
+    require_initialized_database(url)
+
+    def operation(session: Session):
+        try:
+            with session.begin_nested():
+                result = _review(session, verdict, actor="agent:chatgpt")
+                if not approved_preview or (
+                    verdict.decision == "approve" and result["draft"] != approved_preview
+                ):
+                    raise ManualReview("preview_changed")
+        except ManualReview as exc:
+            reason = str(exc)
+            # Only uncertainty about this exact pending item reserves it for
+            # the owner. Never lock a different revision or a delivery retry.
+            if reason in {"unresolved", "low_confidence", "insufficient_evidence"}:
+                update = session.get(
+                    models.ProposedEventUpdate, int(verdict.review_id.split(":")[1])
+                )
+                marker = {
+                    "reason": reason,
+                    "reviewer": verdict.confidence,
+                    "revision": verdict.revision,
+                    "run_id": verdict.run_id,
+                }
+                update.evidence = [*update.evidence, "agent-review-human:v1 " + json.dumps(marker)]
+            return {"status": "human", "reason": reason}
+        if verdict.decision == "reject":
+            return {"status": "rejected"}
+        return {"status": "queued", "message_id": result["message_id"]}
+
+    return run_serialized_transaction(operation, database_url=url)
 
 
 def main():

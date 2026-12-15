@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import sys
 import time
@@ -18,6 +19,7 @@ from run4221.agent.review_mcp import create_server, main
 from run4221.agent.review_oauth import (
     CLIENT,
     ISSUER,
+    MODERATE,
     REDIRECT,
     RESOURCE,
     SCOPE,
@@ -25,7 +27,9 @@ from run4221.agent.review_oauth import (
     create_auth_app,
 )
 from run4221.bot import moderator
+from run4221.db.repository import get_proposed_event_update, reject_proposed_event_update
 from tests.test_review_mcp import db, proposal  # noqa: F401
+from tests.test_submit_review import ready, snapshot  # noqa: F401
 
 VERIFIER = "X" * 50
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode()[:-1]
@@ -77,8 +81,8 @@ def bot_command(
     return message.answer
 
 
-def login_form(client):
-    page = client.get("/authorize", params=QUERY)
+def login_form(client, query=QUERY):
+    page = client.get("/authorize", params=query)
     assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
     assert page.headers["referrer-policy"] == "strict-origin"
     assert "HttpOnly" in page.headers["set-cookie"]
@@ -94,9 +98,9 @@ def consent(client, login, nonce, query=QUERY, origin=ISSUER):
     )
 
 
-def grant_request(path, client, login=None):
+def grant_request(path, client, login=None, query=QUERY):
     login = login or grants.issue_login(path)
-    response = consent(client, login, login_form(client))
+    response = consent(client, login, login_form(client, query), query)
     assert response.status_code == 303
     callback = urlsplit(response.headers["location"])
     assert callback._replace(query="").geturl() == REDIRECT
@@ -121,7 +125,7 @@ def refresh_request(pair):
     }
 
 
-def mcp_read(client, token):
+def mcp_read(client, token, name="list_reviews", **args):
     version = "2026-07-28"
     return client.post(
         "/mcp",
@@ -129,7 +133,7 @@ def mcp_read(client, token):
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": version,
             "Mcp-Method": "tools/call",
-            "Mcp-Name": "list_reviews",
+            "Mcp-Name": name,
             "Authorization": f"Bearer {token}",
         },
         json={
@@ -137,8 +141,8 @@ def mcp_read(client, token):
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "list_reviews",
-                "arguments": {},
+                "name": name,
+                "arguments": args,
                 "_meta": {
                     types.PROTOCOL_VERSION_META_KEY: version,
                     types.CLIENT_INFO_META_KEY: {"name": "review-test", "version": "1"},
@@ -207,7 +211,7 @@ def test_owner_login_end_to_end_and_revocation(auth, db, monkeypatch):  # noqa: 
 def test_no_code_or_revocation_outside_owner_chat(auth, monkeypatch, kwargs):
     path, _ = auth
     login = grants.issue_login(path)
-    for command in ("review_login", "review_revoke"):
+    for command in ("review_login", "review_moderate", "review_revoke"):
         bot_command(monkeypatch, path, command, **kwargs).assert_not_awaited()
     assert grants.lookup(path, "login", login)
 
@@ -320,3 +324,149 @@ def test_http_requires_explicit_mode_and_separate_state(auth, monkeypatch):
         )
         with pytest.raises(SystemExit):
             main()
+
+
+WRITE_QUERY = QUERY | {"scope": MODERATE}
+
+
+def test_moderation_needs_a_new_owner_consent(auth, monkeypatch):
+    path, reader = auth
+    pair = reader.post("/token", data=grant_request(path, reader)).json()
+    with TestClient(
+        create_auth_app(path, moderate=True), base_url=ISSUER, follow_redirects=False
+    ) as writer:
+        assert writer.get("/authorize", params=QUERY).status_code == 400
+        assert reader.get("/authorize", params=WRITE_QUERY).status_code == 400
+        assert writer.post("/token", data=refresh_request(pair)).status_code == 400
+        assert not grants.lookup(path, "access", pair["access_token"], moderate=True)
+        assert grants.lookup(path, "access", pair["access_token"])
+        text = writer.get("/authorize", params=WRITE_QUERY).text
+        assert "/review_moderate" in text and "@run4221" in text and "0.90" in text
+        read_code = grants.issue_login(path)
+        nonce = login_form(writer, WRITE_QUERY)
+        assert consent(writer, read_code, nonce, WRITE_QUERY).status_code == 403
+        reply = bot_command(monkeypatch, path, "review_moderate")
+        warning = reply.await_args.args[0]
+        assert "approve or reject" in warning and "@run4221" in warning
+        login = re.search("<code>([^<]+)</code>", warning)[1]
+        assert consent(reader, login, login_form(reader)).status_code == 403
+        data = grant_request(path, writer, login, WRITE_QUERY)
+        assert reader.post("/token", data=data).status_code == 400
+        elevated = writer.post("/token", data=data).json()
+        assert elevated["scope"] == MODERATE
+        assert not grants.lookup(path, "access", pair["access_token"])
+        assert not grants.lookup(path, "access", elevated["access_token"])
+        assert reader.post("/token", data=refresh_request(elevated)).status_code == 400
+        new = writer.post("/token", data=refresh_request(elevated)).json()
+        assert new["scope"] == MODERATE
+        assert writer.post("/token", data=refresh_request(elevated)).status_code == 400
+        assert not grants.lookup(path, "access", new["access_token"], moderate=True)
+
+
+@pytest.fixture
+def moderated(ready, auth):  # noqa: F811
+    path, reader = auth
+    events, _, verdict = ready
+    app = create_server(events, auth_state=path, moderate=True).streamable_http_app(
+        stateless_http=True, json_response=True
+    )
+    with (
+        TestClient(app, base_url="http://127.0.0.1:8082") as mcp,
+        TestClient(
+            create_auth_app(path, moderate=True), base_url=ISSUER, follow_redirects=False
+        ) as writer,
+    ):
+        old = reader.post("/token", data=grant_request(path, reader)).json()
+        assert mcp_read(mcp, old["access_token"]).status_code == 401
+        login = grants.issue_login(path, moderate=True)
+        pair = writer.post("/token", data=grant_request(path, writer, login, WRITE_QUERY)).json()
+        token = pair["access_token"]
+        response = mcp_read(
+            mcp, token, "get_review", review_id=verdict.review_id, revision=verdict.revision
+        )
+        item = json.loads(response.json()["result"]["content"][0]["text"])
+        assert "Sold out" in item["post_on_approval"] and item["channel"] == "@run4221"
+        assert "confidence" not in item and snapshot(events) == ["waitlist", "pending", "waitlist"]
+        assessment = verdict.model_dump(exclude={"run_id", "checked_at", "review_id", "revision"})
+        args = {"decision_ref": item["decision_ref"], "assessment": assessment}
+        yield events, writer, pair, mcp, args
+
+
+def submit(mcp, pair, args):
+    result = mcp_read(mcp, pair["access_token"], "submit_review", **args)
+    assert result.status_code == 200
+    body = result.json()["result"]
+    assert not body.get("isError"), body
+    return json.loads(body["content"][0]["text"])
+
+
+@pytest.mark.parametrize(
+    "changes,expected,state",
+    [
+        ({}, "queued", ["sold_out", "applied", "waitlist"]),
+        ({"decision": "reject"}, "rejected", ["waitlist", "rejected", "waitlist"]),
+        ({"decision": "human"}, "human", ["waitlist", "pending", "waitlist"]),
+        ({"confidence": 0.89}, "human", ["waitlist", "pending", "waitlist"]),
+        ({"unambiguous": False}, "human", ["waitlist", "pending", "waitlist"]),
+        (
+            {"official_urls": ["https://other.invalid/"]},
+            "human",
+            ["waitlist", "pending", "waitlist"],
+        ),
+    ],
+)
+def test_direct_decision_and_replay(moderated, changes, expected, state):
+    events, _, pair, mcp, args = moderated
+    args["assessment"].update(changes)
+    assert submit(mcp, pair, args)["status"] == expected
+    assert submit(mcp, pair, args)["status"] == "human"
+    assert snapshot(events) == state
+    queue = mcp_read(mcp, pair["access_token"])
+    assert json.loads(queue.json()["result"]["content"][0]["text"])["reviews"] == []
+    if expected == "human":
+        url = f"sqlite:///{events}"
+        item = get_proposed_event_update(1, database_url=url)
+        assert item.status == "pending" and item.evidence[-1].startswith("agent-review-human:v1 ")
+        assert reject_proposed_event_update(1, database_url=url).status == "rejected"
+
+
+def test_changed_template_rolls_back_even_after_claim(moderated, monkeypatch):
+    events, _, pair, mcp, args = moderated
+    from run4221.posting import ledger
+
+    def replacement(*args, **kwargs):
+        return "Different news"
+
+    monkeypatch.setattr(ledger, "render_channel_message", replacement)
+    monkeypatch.setattr("run4221.agent.submit_review.render_channel_message", replacement)
+    assert submit(mcp, pair, args)["status"] == "human"
+    assert snapshot(events) == ["waitlist", "pending", "waitlist"]
+
+
+def test_moderator_rotation_and_revocation_invalidate_preview(moderated):
+    events, writer, pair, mcp, args = moderated
+    new = writer.post("/token", data=refresh_request(pair)).json()
+    assert mcp_read(mcp, pair["access_token"], "submit_review", **args).status_code == 401
+    assert submit(mcp, new, args)["status"] == "human"
+    writer.post("/revoke", data={"client_id": CLIENT, "token": new["access_token"]})
+    assert mcp_read(mcp, new["access_token"], "submit_review", **args).status_code == 401
+    assert snapshot(events) == ["waitlist", "pending", "waitlist"]
+
+
+def test_direct_decision_forbids_replacement_text(moderated):
+    events, _, pair, mcp, args = moderated
+    args["assessment"]["text"] = "send me instead"
+    response = mcp_read(mcp, pair["access_token"], "submit_review", **args)
+    assert response.json()["result"]["isError"]
+    assert snapshot(events) == ["waitlist", "pending", "waitlist"]
+
+
+def test_no_moderation_over_stdio_or_synthetic_server(tmp_path, monkeypatch):
+    for mode in ([], ["--synthetic", "--loopback-http"]):
+        monkeypatch.setattr(
+            sys, "argv", ["review", "--database", str(tmp_path), "--moderate", *mode]
+        )
+        with pytest.raises(SystemExit):
+            main()
+    with pytest.raises(ValueError):
+        create_server(tmp_path, moderate=True)

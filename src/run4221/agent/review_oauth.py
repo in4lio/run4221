@@ -1,4 +1,4 @@
-"""Single-client OAuth for review reads. No bot credentials or event database here."""
+"""Single-client OAuth for one review profile. No bot credentials or event database."""
 
 import argparse
 import hashlib
@@ -26,7 +26,15 @@ from run4221.agent import review_access as grants
 ISSUER = "https://run4221.com"
 RESOURCE = ISSUER + "/mcp"
 SCOPE = "reviews:read"
-AUTH = AuthSettings(issuer_url=ISSUER, resource_server_url=RESOURCE, required_scopes=[SCOPE])
+MODERATE = "reviews:moderate"
+
+
+def review_auth(moderate: bool) -> AuthSettings:
+    return AuthSettings(
+        issuer_url=ISSUER,
+        resource_server_url=RESOURCE,
+        required_scopes=[MODERATE if moderate else SCOPE],
+    )
 
 
 def chatgpt_client(callback_id: str | None) -> tuple[str, str]:
@@ -60,18 +68,19 @@ HEADERS = {
 
 
 class ReviewVerifier:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, moderate: bool = False):
         self.path = path
+        self.moderate = moderate
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        row = grants.lookup(self.path, "access", token)
+        row = grants.lookup(self.path, "access", token, moderate=self.moderate)
         if row:
             return AccessToken(
                 token=token,
                 client_id=CLIENT,
                 subject="owner",
                 resource=RESOURCE,
-                scopes=[SCOPE],
+                scopes=[MODERATE if self.moderate else SCOPE],
                 expires_at=row[0],
                 claims={"iss": ISSUER},
             )
@@ -81,50 +90,54 @@ class ReviewVerifier:
 class _Provider:
     """The MCP SDK validates the grant, client, redirect URI and S256 verifier."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, moderate: bool):
         self.path = path
+        self.moderate = moderate
+        self.scope = MODERATE if moderate else SCOPE
 
     async def get_client(self, client_id):
         if client_id == CLIENT:
             return OAuthClientInformationFull(
                 client_id=CLIENT,
                 redirect_uris=[REDIRECT],
-                scope=SCOPE,
+                scope=self.scope,
                 token_endpoint_auth_method="none",
             )
 
     async def load_authorization_code(self, client, authorization_code):
-        if row := grants.lookup(self.path, "code", authorization_code):
+        if row := grants.lookup(self.path, "code", authorization_code, moderate=self.moderate):
             return AuthorizationCode(
                 code=authorization_code,
                 client_id=CLIENT,
                 subject="owner",
                 resource=RESOURCE,
                 expires_at=row[0],
-                scopes=[SCOPE],
+                scopes=[self.scope],
                 code_challenge=row[1],
                 redirect_uri=REDIRECT,
                 redirect_uri_provided_explicitly=True,
             )
 
     async def load_refresh_token(self, client, refresh_token):
-        if row := grants.lookup(self.path, "refresh", refresh_token):
+        if row := grants.lookup(self.path, "refresh", refresh_token, moderate=self.moderate):
             return RefreshToken(
                 token=refresh_token,
                 client_id=CLIENT,
                 subject="owner",
                 expires_at=row[0],
-                scopes=[SCOPE],
+                scopes=[self.scope],
             )
-        if grants.lookup(self.path, "spent", refresh_token):
+        if grants.lookup(self.path, "spent", refresh_token, moderate=self.moderate):
             grants.revoke(self.path, refresh_token)
 
     def _exchange(self, kind, secret):
-        result = grants.exchange(self.path, kind, secret)
+        result = grants.exchange(self.path, kind, secret, moderate=self.moderate)
         if not result:
             raise TokenError("invalid_grant")
         access, refresh, ttl = result
-        return OAuthToken(access_token=access, refresh_token=refresh, expires_in=ttl, scope=SCOPE)
+        return OAuthToken(
+            access_token=access, refresh_token=refresh, expires_in=ttl, scope=self.scope
+        )
 
     async def exchange_authorization_code(self, client, authorization_code):
         return self._exchange("code", authorization_code.code)
@@ -140,7 +153,7 @@ async def metadata(request: Request):
             "authorization_endpoint": ISSUER + "/authorize",
             "token_endpoint": ISSUER + "/token",
             "revocation_endpoint": ISSUER + "/revoke",
-            "scopes_supported": [SCOPE],
+            "scopes_supported": [request.app.state.scope],
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
@@ -160,6 +173,8 @@ def _form(request: Request) -> bool:
 
 async def authorize(request: Request):
     q = request.query_params
+    scope = request.app.state.scope
+    moderate = scope == MODERATE
     expected = {
         "client_id": CLIENT,
         "redirect_uri": REDIRECT,
@@ -170,7 +185,7 @@ async def authorize(request: Request):
     if (
         len(q.multi_items()) != len(q)
         or any(q.get(k) != v for k, v in expected.items())
-        or q.get("scope", SCOPE) != SCOPE
+        or q.get("scope", SCOPE) != scope
         or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", q.get("code_challenge", ""))
         or not 1 <= len(q.get("state", "")) <= 2048
     ):
@@ -182,21 +197,36 @@ async def authorize(request: Request):
 
     if request.method == "GET":
         nonce = secrets.token_urlsafe(24)
+        if moderate:
+            title = "Allow ChatGPT to moderate registration changes?"
+            detail = (
+                "For up to 30 days, ChatGPT can read pending reviews and approve or reject "
+                "registration status changes. Approval queues a standard public post to "
+                "@run4221 and updates run4221.com after publication. Both scores must be "
+                "at least 0.90. ChatGPT cannot add events, change dates or write custom posts."
+            )
+            command, button = "/review_moderate", "Allow status decisions and public posts"
+        else:
+            title = "Allow ChatGPT to read pending reviews?"
+            detail = (
+                "ChatGPT can read proposed registration changes and eligible announcement "
+                "drafts for up to 30 days. It cannot edit events, make decisions or publish posts."
+            )
+            command, button = "/review_login", "Allow read access"
         page = HTMLResponse(
             f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Run4221 review access</title><h1>Allow ChatGPT to read pending reviews?</h1>
-<p>ChatGPT can read proposed registration changes and eligible announcement drafts
-for up to 30 days. It cannot edit events, make decisions or publish posts.</p>
+<title>Run4221 review access</title><h1>{title}</h1>
+<p>{detail}</p>
 <p>Complete this step within {FORM_MINUTES} minutes of opening the page.
 If you come back later, start a new connection from ChatGPT.</p>
-<p>Continue only if you started this connection in ChatGPT. Send <code>/review_login</code>
+<p>Continue only if you started this connection in ChatGPT. Send <code>{command}</code>
 to <a href="https://t.me/run4221bot" target="_blank" rel="noopener">@run4221bot</a>
 in a private chat. Paste the code here within five minutes.</p>
 <form method="post"><input type="hidden" name="nonce" value="{nonce}">
 <label>One-time code <input name="login" required type="password"
 autocomplete="one-time-code" maxlength="32"></label>
-<button>Allow read access</button></form>
+<button>{button}</button></form>
 <p>Close this tab to cancel. Send <code>/review_revoke</code> to the bot to disconnect.</p>
 </html>""",
             headers=HEADERS,
@@ -236,7 +266,10 @@ Request a new code from @run4221bot if your code is more than five minutes old.<
             headers=HEADERS,
         )
     code = grants.consent(
-        request.app.state.path, str(form.get("login", "")).strip(), q["code_challenge"]
+        request.app.state.path,
+        str(form.get("login", "")).strip(),
+        q["code_challenge"],
+        moderate=moderate,
     )
     if not code:
         return Response(
@@ -258,7 +291,7 @@ async def token(request: Request):
     if (
         len(data.multi_items()) != len(data)
         or data.get("client_id") != CLIENT
-        or data.get("scope", SCOPE) != SCOPE
+        or data.get("scope", request.app.state.scope) != request.app.state.scope
     ):
         return JSONResponse({"error": "invalid_request"}, status_code=400, headers=HEADERS)
     if request.url.path == "/revoke":
@@ -273,14 +306,15 @@ async def token(request: Request):
     return await request.app.state.handler.handle(request)
 
 
-def create_auth_app(path: Path):
+def create_auth_app(path: Path, *, moderate: bool = False):
     grants.initialize(path)
+    auth = review_auth(moderate)
     app = Starlette(
         routes=[
             *create_protected_resource_routes(
-                resource_url=AUTH.resource_server_url,
-                authorization_servers=[AUTH.issuer_url],
-                scopes_supported=[SCOPE],
+                resource_url=auth.resource_server_url,
+                authorization_servers=[auth.issuer_url],
+                scopes_supported=auth.required_scopes,
             ),
             Route("/.well-known/oauth-authorization-server", metadata),
             Route("/authorize", authorize, methods=["GET", "POST"]),
@@ -289,7 +323,8 @@ def create_auth_app(path: Path):
         ]
     )
     app.state.path = path
-    provider = _Provider(path)
+    provider = _Provider(path, moderate)
+    app.state.scope = provider.scope
     app.state.handler = TokenHandler(provider, ClientAuthenticator(provider))
     return RequestBodyLimitMiddleware(app, 8192)
 
@@ -297,6 +332,7 @@ def create_auth_app(path: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument("--moderate", action="store_true", help="Require a new moderator grant.")
     parser.add_argument(
         "--container-http",
         action="store_true",
@@ -304,7 +340,7 @@ def main():
     )
     args = parser.parse_args()
     uvicorn.run(
-        create_auth_app(args.state),
+        create_auth_app(args.state, moderate=args.moderate),
         host="0.0.0.0" if args.container_http else "127.0.0.1",
         port=8083,
         access_log=False,

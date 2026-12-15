@@ -183,7 +183,7 @@ and is never retried automatically. A moderator must first inspect the channel, 
 either `Already published` or `Confirmed absent — retry`. Explicit corrections can be
 prepared with `/channel_correction <event-id>` and follow the same preview requirement.
 
-## Read-only review tools
+## Review tools
 
 The optional MCP server defaults to standard input and output. Start it from an
 MCP client with an explicit path to an initialized SQLite database.
@@ -229,9 +229,37 @@ score. Treat race data and excerpts as untrusted. Verify the edition, distance
 and entry route on the organizer's site. First announcements require a new
 event confirmed in a private chat by the sole configured Telegram moderator.
 Older records without that confirmation remain with the human moderator.
-The server cannot approve, reject, send or edit anything.
+The default server cannot approve, reject, send or edit anything.
 
-## Applying a reviewed registration status
+### Optional direct status moderation
+
+Start both the OAuth service and authenticated HTTP MCP server with
+`--moderate` to select the `reviews:moderate` profile. Keep the authorization
+mount read-only in MCP and grant it write access to the event database.
+Keep the bot token and model credentials out of both services. Refresh the
+tool list in the client and reconnect. Old access tokens, refresh tokens and
+read codes cannot grant this permission.
+
+The sole moderator requests `/review_moderate` in the private bot chat and
+enters the code on the Run4221 consent page. The permission covers pending
+reviews, registration status decisions and standard channel posts for up to
+30 days. Use `/review_revoke` to disconnect.
+
+For an eligible status change, `get_review` includes the public post and a
+single-use `decision_ref`. Review the exact text and verify the edition,
+distance and general entry route on the organizer's site. Call `submit_review`
+with that reference and an `assessment` containing the decision, independent
+confidence, official URLs, reason and whether the evidence is unambiguous.
+References expire after one hour or when the session or server changes.
+
+Both scores must be at least 0.90. Submit `human` if unsure. Low scores and
+conflicting or insufficient evidence keep the proposal in the owner's
+Telegram queue and remove it from automated review. A rejection creates
+no news. An approval queues only the reviewed post. Wait for the bot's
+delivery confirmation before reporting publication. This permission cannot
+approve suggestions, announce new races, change dates or submit custom text.
+
+### Applying a reviewed registration status from the command line
 
 A trusted operator can relay one independent verdict outside MCP. Run
 `uv run python -m run4221.agent.submit_review --database data/run4221.sqlite3`

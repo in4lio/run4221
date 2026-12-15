@@ -346,7 +346,7 @@ EDIT_FIELD_ALIASES = {
 }
 
 
-@router.message(Command("review_login", "review_revoke"))
+@router.message(Command("review_login", "review_moderate", "review_revoke"))
 async def handle_review_access(message: Message, command: CommandObject) -> None:
     settings = get_settings()
     user = message.from_user
@@ -364,13 +364,20 @@ async def handle_review_access(message: Message, command: CommandObject) -> None
         review_access.revoke(settings.review_auth_db)
         await message.answer("ChatGPT review access revoked. All login codes are invalid.")
         return
-    code = review_access.issue_login(settings.review_auth_db)
+    moderate = command.command == "review_moderate"
+    code = review_access.issue_login(settings.review_auth_db, moderate=moderate)
+    permission = (
+        "This allows ChatGPT to review pending changes, approve or reject registration "
+        "statuses and queue standard posts to @run4221 for up to 30 days. "
+        "Both scores must be at least 0.90. "
+        if moderate else "This grants read access to pending reviews for up to 30 days. "
+    )
     await message.answer(
         "<b>ChatGPT review access</b>\n\n"
         f"<code>{code}</code>\n\n"
         "Paste this code only on https://run4221.com/authorize within five minutes. "
         "Do not send it to anyone or paste it into ChatGPT. "
-        "This grants read access to pending reviews for up to 30 days. "
+        f"{permission}"
         "Use /review_revoke to disconnect.",
         protect_content=True,
         reply_markup=InlineKeyboardMarkup(

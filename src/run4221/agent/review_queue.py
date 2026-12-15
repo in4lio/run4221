@@ -19,6 +19,10 @@ WITH items AS (
            NULL AS draft, NULL AS draft_window
     FROM proposed_event_updates
     WHERE status='pending' AND update_type='registration_window'
+      AND NOT EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN json_valid(evidence) THEN evidence ELSE '[]' END)
+          WHERE value GLOB 'agent-review-human:v1 *'
+      )
     UNION ALL
     SELECT 'announcement:' || id, 'announcement', event_id, created_at,
            NULL, NULL, NULL, text, registration_window_id

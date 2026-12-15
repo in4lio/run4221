@@ -50,48 +50,81 @@ def _lookup(db, kind, secret):
     ).fetchone()
 
 
-def issue_login(path: Path) -> str:
-    with _write(path) as db:
-        db.execute("DELETE FROM review_grants WHERE kind='login'")
-        return _issue(db, "login", int(time.time()) + LOGIN_SECONDS)
+def _kind(kind: str, moderate: bool) -> str:
+    # Keep both profiles disjoint, including logins and outstanding refresh
+    # tokens. Switching the server mode cannot upgrade an earlier consent.
+    return f"moderate:{kind}" if moderate else kind
 
 
-def consent(path: Path, login: str, challenge: str) -> str | None:
+def issue_login(path: Path, *, moderate: bool = False) -> str:
     with _write(path) as db:
-        if not _lookup(db, "login", login):
+        db.execute("DELETE FROM review_grants WHERE kind IN ('login','moderate:login')")
+        return _issue(db, _kind("login", moderate), int(time.time()) + LOGIN_SECONDS)
+
+
+def consent(path: Path, login: str, challenge: str, *, moderate: bool = False) -> str | None:
+    with _write(path) as db:
+        if not _lookup(db, _kind("login", moderate), login):
             return None
         # A fresh approval supersedes all previous sessions and pending codes.
         db.execute("DELETE FROM review_grants")
-        return _issue(db, "code", int(time.time()) + CODE_SECONDS, challenge=challenge)
+        return _issue(
+            db, _kind("code", moderate), int(time.time()) + CODE_SECONDS, challenge=challenge
+        )
 
 
-def lookup(path: Path, kind: str, secret: str) -> tuple[int, str | None] | None:
+def lookup(
+    path: Path, kind: str, secret: str, *, moderate: bool = False
+) -> tuple[int, str | None] | None:
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        return _lookup(db, kind, secret)
+        return _lookup(db, _kind(kind, moderate), secret)
 
 
-def exchange(path: Path, kind: str, secret: str) -> tuple[str, str, int] | None:
+def _revoke_family(db):
+    db.execute(
+        "DELETE FROM review_grants "
+        "WHERE kind NOT IN ('login','moderate:login','code','moderate:code')"
+    )
+
+
+def exchange(
+    path: Path, kind: str, secret: str, *, moderate: bool = False
+) -> tuple[str, str, int] | None:
     if kind not in ("code", "refresh"):
         raise ValueError("Invalid grant type")
     with _write(path) as db:
-        grant = _lookup(db, kind, secret)
+        grant = _lookup(db, _kind(kind, moderate), secret)
         if not grant:
-            if kind == "refresh" and _lookup(db, "spent", secret):
-                db.execute("DELETE FROM review_grants WHERE kind IN ('access','refresh','spent')")
+            if kind == "refresh" and _lookup(db, _kind("spent", moderate), secret):
+                _revoke_family(db)
             return None
         now = int(time.time())
         end = now + SESSION_SECONDS if kind == "code" else grant[0]
         ttl = min(end - now, ACCESS_SECONDS)
         if ttl <= 0:
             return None
-        db.execute("DELETE FROM review_grants WHERE kind IN ('code','access')")
-        db.execute("UPDATE review_grants SET kind='spent' WHERE kind='refresh'")
-        return _issue(db, "access", now + ttl), _issue(db, "refresh", end), ttl
+        db.execute(
+            "DELETE FROM review_grants WHERE kind IN (?,?)",
+            (_kind("code", moderate), _kind("access", moderate)),
+        )
+        db.execute(
+            "UPDATE review_grants SET kind=? WHERE kind=?",
+            (_kind("spent", moderate), _kind("refresh", moderate)),
+        )
+        return (
+            _issue(db, _kind("access", moderate), now + ttl),
+            _issue(db, _kind("refresh", moderate), end),
+            ttl,
+        )
 
 
 def revoke(path: Path, token: str | None = None) -> None:
     with _write(path) as db:
         if token is None:
             db.execute("DELETE FROM review_grants")
-        elif any(_lookup(db, kind, token) for kind in ("access", "refresh", "spent")):
-            db.execute("DELETE FROM review_grants WHERE kind IN ('access','refresh','spent')")
+        elif any(
+            _lookup(db, _kind(kind, mode), token)
+            for mode in (False, True)
+            for kind in ("access", "refresh", "spent")
+        ):
+            _revoke_family(db)
