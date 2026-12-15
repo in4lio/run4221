@@ -80,6 +80,7 @@ def bot_command(
 def login_form(client):
     page = client.get("/authorize", params=QUERY)
     assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+    assert page.headers["referrer-policy"] == "strict-origin"
     assert "HttpOnly" in page.headers["set-cookie"]
     return re.search('name="nonce" value="([^"]+)"', page.text)[1]
 
@@ -235,6 +236,7 @@ def test_consent_binding_and_expiry(auth, monkeypatch):
     nonce = login_form(client)
     assert consent(client, old, nonce).status_code == 403
     assert consent(client, login, nonce, origin="https://other.invalid").status_code == 403
+    assert consent(client, login, nonce, origin="null").status_code == 403
     assert consent(client, login, nonce, QUERY | {"state": "changed"}).status_code == 403
     assert consent(client, login, "guess").status_code == 403
     assert grants.lookup(path, "login", login)

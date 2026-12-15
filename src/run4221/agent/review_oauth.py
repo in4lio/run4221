@@ -48,7 +48,9 @@ CLIENT, REDIRECT = chatgpt_client(os.getenv("REVIEW_CHATGPT_CALLBACK_ID"))
 COOKIE = "__Host-review"
 HEADERS = {
     "Cache-Control": "no-store",
-    "Referrer-Policy": "no-referrer",
+    # A browser can send Origin: null on form POSTs with "no-referrer".
+    # Send the origin only, keeping the OAuth query out of referrers.
+    "Referrer-Policy": "strict-origin",
     "Content-Security-Policy": (
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
         "form-action 'self' https://chatgpt.com"
