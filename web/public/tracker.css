@@ -400,6 +400,13 @@ html {
   color: var(--rt-slate);
   font-size: 14px;
 }
+#races42 .rt-disclaimer {
+  padding: 18px var(--rt-pad) 24px;
+  color: var(--rt-slate);
+  font: 430 13px/1.55 var(--rt-font);
+  text-align: center;
+  text-wrap: balance;
+}
 #races42 .rt-info {
   display: flex;
   align-items: center;
