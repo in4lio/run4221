@@ -234,14 +234,15 @@ The default server cannot approve, reject, send or edit anything.
 ### Optional direct status moderation
 
 Start both the OAuth service and authenticated HTTP MCP server with
-`--moderate` to select the `reviews:moderate` profile. Keep both database
+`--moderate` to offer `reviews:moderate` in addition to `reviews:read`. Keep both database
 directories read-only in MCP. With channel publishing and one moderator
 configured, the bot listens on a private Unix socket beside its authorization
 database. Run MCP as the owner of the authorization file so it can connect.
 The bot verifies the grant again and performs the transaction.
 Keep the bot token and model credentials out of both services. Refresh the
-tool list in the client and reconnect. Old access tokens, refresh tokens and
-read codes cannot grant this permission.
+tool list in the client and reconnect. Read-only sessions can discover the
+new tools, but cannot obtain decision references or submit decisions.
+Old access tokens, refresh tokens and read codes cannot grant this permission.
 
 The sole moderator requests `/review_moderate` in the private bot chat and
 enters the code on the Run4221 consent page. The permission covers pending

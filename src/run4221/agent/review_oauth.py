@@ -1,4 +1,4 @@
-"""Single-client OAuth for one review profile. No bot credentials or event database."""
+"""Single-client OAuth with separate grants for review reads and decisions."""
 
 import argparse
 import hashlib
@@ -29,11 +29,11 @@ SCOPE = "reviews:read"
 MODERATE = "reviews:moderate"
 
 
-def review_auth(moderate: bool) -> AuthSettings:
+def review_auth() -> AuthSettings:
     return AuthSettings(
         issuer_url=ISSUER,
         resource_server_url=RESOURCE,
-        required_scopes=[MODERATE if moderate else SCOPE],
+        required_scopes=[SCOPE],
     )
 
 
@@ -73,14 +73,18 @@ class ReviewVerifier:
         self.moderate = moderate
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        row = grants.lookup(self.path, "access", token, moderate=self.moderate)
+        row = grants.lookup(self.path, "access", token)
+        scopes = [SCOPE]
+        if not row and self.moderate:
+            row = grants.lookup(self.path, "access", token, moderate=True)
+            scopes.append(MODERATE)
         if row:
             return AccessToken(
                 token=token,
                 client_id=CLIENT,
                 subject="owner",
                 resource=RESOURCE,
-                scopes=[MODERATE if self.moderate else SCOPE],
+                scopes=scopes,
                 expires_at=row[0],
                 claims={"iss": ISSUER},
             )
@@ -93,7 +97,8 @@ class _Provider:
     def __init__(self, path: Path, moderate: bool):
         self.path = path
         self.moderate = moderate
-        self.scope = MODERATE if moderate else SCOPE
+        self.scopes = [SCOPE, MODERATE] if moderate else [SCOPE]
+        self.scope = " ".join(self.scopes)
 
     async def get_client(self, client_id):
         if client_id == CLIENT:
@@ -112,7 +117,7 @@ class _Provider:
                 subject="owner",
                 resource=RESOURCE,
                 expires_at=row[0],
-                scopes=[self.scope],
+                scopes=self.scopes,
                 code_challenge=row[1],
                 redirect_uri=REDIRECT,
                 redirect_uri_provided_explicitly=True,
@@ -125,7 +130,7 @@ class _Provider:
                 client_id=CLIENT,
                 subject="owner",
                 expires_at=row[0],
-                scopes=[self.scope],
+                scopes=self.scopes,
             )
         if grants.lookup(self.path, "spent", refresh_token, moderate=self.moderate):
             grants.revoke(self.path, refresh_token)
@@ -153,7 +158,7 @@ async def metadata(request: Request):
             "authorization_endpoint": ISSUER + "/authorize",
             "token_endpoint": ISSUER + "/token",
             "revocation_endpoint": ISSUER + "/revoke",
-            "scopes_supported": [request.app.state.scope],
+            "scopes_supported": request.app.state.scopes,
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
@@ -173,8 +178,8 @@ def _form(request: Request) -> bool:
 
 async def authorize(request: Request):
     q = request.query_params
-    scope = request.app.state.scope
-    moderate = scope == MODERATE
+    requested = q.get("scope", SCOPE).split()
+    moderate = MODERATE in requested
     expected = {
         "client_id": CLIENT,
         "redirect_uri": REDIRECT,
@@ -185,7 +190,9 @@ async def authorize(request: Request):
     if (
         len(q.multi_items()) != len(q)
         or any(q.get(k) != v for k, v in expected.items())
-        or q.get("scope", SCOPE) != scope
+        or not requested
+        or len(set(requested)) != len(requested)
+        or not set(requested).issubset(request.app.state.scopes)
         or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", q.get("code_challenge", ""))
         or not 1 <= len(q.get("state", "")) <= 2048
     ):
@@ -288,11 +295,7 @@ async def token(request: Request):
     if not _form(request):
         return Response(status_code=415)
     data = await request.form()
-    if (
-        len(data.multi_items()) != len(data)
-        or data.get("client_id") != CLIENT
-        or data.get("scope", request.app.state.scope) != request.app.state.scope
-    ):
+    if len(data.multi_items()) != len(data) or data.get("client_id") != CLIENT:
         return JSONResponse({"error": "invalid_request"}, status_code=400, headers=HEADERS)
     if request.url.path == "/revoke":
         grants.revoke(request.app.state.path, str(data.get("token", "")))
@@ -303,18 +306,31 @@ async def token(request: Request):
         r"[a-zA-Z0-9._~-]{43,128}", str(data.get("code_verifier", ""))
     ):
         return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=HEADERS)
-    return await request.app.state.handler.handle(request)
+    # Select the handler from the original grant, never from requested scope.
+    refresh = data.get("grant_type") == "refresh_token"
+    secret = str(data.get("refresh_token" if refresh else "code", ""))
+    kinds = ("refresh", "spent") if refresh else ("code",)
+    moderate = MODERATE in request.app.state.scopes and any(
+        grants.lookup(request.app.state.path, kind, secret, moderate=True) for kind in kinds
+    )
+    if "scope" in data:
+        requested = set(str(data["scope"]).split())
+        expected = {SCOPE, MODERATE} if moderate else {SCOPE}
+        if requested != expected and not (moderate and requested == {MODERATE}):
+            return JSONResponse({"error": "invalid_scope"}, status_code=400, headers=HEADERS)
+    return await request.app.state.handlers[moderate].handle(request)
 
 
 def create_auth_app(path: Path, *, moderate: bool = False):
     grants.initialize(path)
-    auth = review_auth(moderate)
+    auth = review_auth()
+    scopes = [SCOPE, MODERATE] if moderate else [SCOPE]
     app = Starlette(
         routes=[
             *create_protected_resource_routes(
                 resource_url=auth.resource_server_url,
                 authorization_servers=[auth.issuer_url],
-                scopes_supported=auth.required_scopes,
+                scopes_supported=scopes,
             ),
             Route("/.well-known/oauth-authorization-server", metadata),
             Route("/authorize", authorize, methods=["GET", "POST"]),
@@ -323,9 +339,11 @@ def create_auth_app(path: Path, *, moderate: bool = False):
         ]
     )
     app.state.path = path
-    provider = _Provider(path, moderate)
-    app.state.scope = provider.scope
-    app.state.handler = TokenHandler(provider, ClientAuthenticator(provider))
+    app.state.scopes = scopes
+    app.state.handlers = {}
+    for mode in [False, True] if moderate else [False]:
+        provider = _Provider(path, mode)
+        app.state.handlers[mode] = TokenHandler(provider, ClientAuthenticator(provider))
     return RequestBodyLimitMiddleware(app, 8192)
 
 

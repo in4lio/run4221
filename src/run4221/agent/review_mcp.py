@@ -15,7 +15,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from run4221.agent import review_queue
-from run4221.agent.review_oauth import MODERATE, ReviewVerifier, review_auth
+from run4221.agent.review_oauth import MODERATE, SCOPE, ReviewVerifier, review_auth
 from run4221.agent.review_socket import send_decision
 from run4221.agent.submit_review import (
     CHANNEL,
@@ -42,7 +42,7 @@ def create_server(
     if moderate and (auth_state is None or database.samefile(auth_state)):
         raise ValueError("Moderation requires separate OAuth state.")
     verifier = ReviewVerifier(auth_state, moderate=moderate) if auth_state is not None else None
-    auth = review_auth(moderate) if verifier else None
+    auth = review_auth() if verifier else None
     meta = (
         {"securitySchemes": [{"type": "oauth2", "scopes": auth.required_scopes}]} if auth else None
     )
@@ -101,7 +101,7 @@ def create_server(
             annotations=ToolAnnotations(
                 readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
             ),
-            meta=meta,
+            meta={"securitySchemes": [{"type": "oauth2", "scopes": [SCOPE, MODERATE]}]},
         )
         async def submit_review(
             decision_ref: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{22}$")],
@@ -113,8 +113,11 @@ def create_server(
             Supply official HTTPS links, confidence from 0 to 1, reason and unambiguous flag.
             Reject only if the proposal is disproved. Ask the owner on a human result.
             """
+            session = _moderator_session()
+            if not session:
+                return {"status": "human", "reason": "moderator_consent_required"}
             preview = previews.pop(decision_ref, None)
-            if not preview or preview[0] != _moderator_session():
+            if not preview or preview[0] != session:
                 return {"status": "human", "reason": "missing_preview"}
             _, review_id, revision, post, checked_at = preview
             if datetime.now(UTC) - checked_at > timedelta(hours=1):

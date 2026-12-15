@@ -331,7 +331,7 @@ def test_http_requires_explicit_mode_and_separate_state(auth, monkeypatch):
             main()
 
 
-WRITE_QUERY = QUERY | {"scope": MODERATE}
+WRITE_QUERY = QUERY | {"scope": SCOPE + " " + MODERATE}
 
 
 def test_moderation_needs_a_new_owner_consent(auth, monkeypatch):
@@ -340,9 +340,15 @@ def test_moderation_needs_a_new_owner_consent(auth, monkeypatch):
     with TestClient(
         create_auth_app(path, moderate=True), base_url=ISSUER, follow_redirects=False
     ) as writer:
-        assert writer.get("/authorize", params=QUERY).status_code == 400
+        read_page = writer.get("/authorize", params=QUERY)
+        assert "/review_login" in read_page.text and "/review_moderate" not in read_page.text
         assert reader.get("/authorize", params=WRITE_QUERY).status_code == 400
-        assert writer.post("/token", data=refresh_request(pair)).status_code == 400
+        assert (
+            writer.post("/token", data=refresh_request(pair) | {"scope": MODERATE}).status_code
+            == 400
+        )
+        pair = writer.post("/token", data=refresh_request(pair)).json()
+        assert pair["scope"] == SCOPE
         assert not grants.lookup(path, "access", pair["access_token"], moderate=True)
         assert grants.lookup(path, "access", pair["access_token"])
         text = writer.get("/authorize", params=WRITE_QUERY).text
@@ -358,12 +364,12 @@ def test_moderation_needs_a_new_owner_consent(auth, monkeypatch):
         data = grant_request(path, writer, login, WRITE_QUERY)
         assert reader.post("/token", data=data).status_code == 400
         elevated = writer.post("/token", data=data).json()
-        assert elevated["scope"] == MODERATE
+        assert elevated["scope"] == WRITE_QUERY["scope"]
         assert not grants.lookup(path, "access", pair["access_token"])
         assert not grants.lookup(path, "access", elevated["access_token"])
         assert reader.post("/token", data=refresh_request(elevated)).status_code == 400
         new = writer.post("/token", data=refresh_request(elevated)).json()
-        assert new["scope"] == MODERATE
+        assert new["scope"] == WRITE_QUERY["scope"]
         assert writer.post("/token", data=refresh_request(elevated)).status_code == 400
         assert not grants.lookup(path, "access", new["access_token"], moderate=True)
 
@@ -383,7 +389,18 @@ def moderated(ready, auth):  # noqa: F811
     ):
         bridge = mcp.portal.call(start_review_socket, path, events)
         old = reader.post("/token", data=grant_request(path, reader)).json()
-        assert mcp_read(mcp, old["access_token"]).status_code == 401
+        assert mcp_read(mcp, old["access_token"]).status_code == 200
+        detail = mcp_read(
+            mcp,
+            old["access_token"],
+            "get_review",
+            review_id=verdict.review_id,
+            revision=verdict.revision,
+        )
+        assert "decision_ref" not in detail.text and "post_on_approval" not in detail.text
+        fields = verdict.model_dump(exclude={"run_id", "checked_at", "review_id", "revision"})
+        denied = submit(mcp, old, {"decision_ref": "x" * 22, "assessment": fields})
+        assert denied == {"status": "human", "reason": "moderator_consent_required"}
         login = grants.issue_login(path, moderate=True)
         pair = writer.post("/token", data=grant_request(path, writer, login, WRITE_QUERY)).json()
         token = pair["access_token"]
