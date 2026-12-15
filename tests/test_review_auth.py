@@ -15,7 +15,15 @@ from starlette.testclient import TestClient
 
 from run4221.agent import review_access as grants
 from run4221.agent.review_mcp import create_server, main
-from run4221.agent.review_oauth import CLIENT, ISSUER, REDIRECT, RESOURCE, SCOPE, create_auth_app
+from run4221.agent.review_oauth import (
+    CLIENT,
+    ISSUER,
+    REDIRECT,
+    RESOURCE,
+    SCOPE,
+    chatgpt_client,
+    create_auth_app,
+)
 from run4221.bot import moderator
 from tests.test_review_mcp import db, proposal  # noqa: F401
 
@@ -31,6 +39,20 @@ QUERY = {
     "code_challenge_method": "S256",
     "resource": RESOURCE,
 }
+
+
+def test_callback_is_pinned_to_a_single_chatgpt_client():
+    assert chatgpt_client(None) == (
+        "https://chatgpt.com/oauth/client.json",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+    )
+    assert chatgpt_client("project_test-1") == (
+        "https://chatgpt.com/oauth/project_test-1/client.json",
+        "https://chatgpt.com/connector/oauth/project_test-1",
+    )
+    for bad in ("", "evil.invalid/a", "../client", "?query", "https://other.invalid"):
+        with pytest.raises(ValueError):
+            chatgpt_client(bad)
 
 
 @pytest.fixture

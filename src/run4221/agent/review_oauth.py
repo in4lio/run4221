@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 import re
 import secrets
 from pathlib import Path
@@ -26,9 +27,24 @@ ISSUER = "https://run4221.com"
 RESOURCE = ISSUER + "/mcp"
 SCOPE = "reviews:read"
 AUTH = AuthSettings(issuer_url=ISSUER, resource_server_url=RESOURCE, required_scopes=[SCOPE])
-# Pin the single supported client and its published redirect. Do not fetch caller-supplied URLs.
-CLIENT = "https://chatgpt.com/oauth/client.json"
-REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
+
+
+def chatgpt_client(callback_id: str | None) -> tuple[str, str]:
+    """Pin one published client/redirect pair. Never derive it from an incoming request."""
+    if callback_id is None:
+        return (
+            "https://chatgpt.com/oauth/client.json",
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+        )
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", callback_id):
+        raise ValueError("Invalid ChatGPT callback ID")
+    return (
+        f"https://chatgpt.com/oauth/{callback_id}/client.json",
+        f"https://chatgpt.com/connector/oauth/{callback_id}",
+    )
+
+
+CLIENT, REDIRECT = chatgpt_client(os.getenv("REVIEW_CHATGPT_CALLBACK_ID"))
 COOKIE = "__Host-review"
 HEADERS = {
     "Cache-Control": "no-store",

@@ -214,6 +214,11 @@ page opened by ChatGPT. Access is limited to `reviews:read` for up to 30 days.
 A new approval replaces the previous session. Use `/review_revoke` to cancel
 pending codes and disconnect immediately. Revoke before changing moderators.
 
+Check the callback URL in the plugin's OAuth settings. For the per-connection
+form `https://chatgpt.com/connector/oauth/<id>`, set `REVIEW_CHATGPT_CALLBACK_ID`
+to that exact ID in both the authorization service and the review MCP server.
+Leave it unset for the stable callback. Revoke before changing the client.
+
 - `list_reviews` returns up to ten pending registration proposals and eligible
   first announcements. Pass `next_offset` as `offset` to continue.
 - `get_review` takes the exact `review_id` and `revision` from that list. If the
