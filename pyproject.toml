@@ -14,6 +14,7 @@ dependencies = [
     "aiogram>=3.22,<4",
     "alembic>=1.13,<2",
     "httpx>=0.27,<1",
+    "mcp>=2.1.1,<3",
     "openai-agents>=0.20,<0.21",
     "pydantic-settings>=2.7,<3",
     "python-dotenv>=1.0,<2",
@@ -31,6 +32,7 @@ run4221-bot = "run4221.bot.app:run"
 run4221-seed-prompts = "run4221.db.seed_prompts:main"
 run4221-seed-suggestions = "run4221.db.seed_suggestions:main"
 run4221-researcher = "run4221.researcher.app:run"
+run4221-review-mcp = "run4221.agent.review_mcp:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/run4221"]

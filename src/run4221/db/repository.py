@@ -329,19 +329,25 @@ def resolve_event_lookup(
     return EventLookup(exact=None, suggestions=suggestions)
 
 
-def add_event(event: EventCreate, database_url: str | None = None) -> TrackedEvent:
+def add_event(
+    event: EventCreate, database_url: str | None = None, *, owner_confirmed: bool = False
+) -> TrackedEvent:
     ensure_database_schema(database_url)
     normalized_public_id = normalize_public_id(event.public_id)
     validate_event_create(event, normalized_public_id)
 
     with session_scope(database_url) as session:
-        return add_event_in_session(session, event, normalized_public_id)
+        return add_event_in_session(
+            session, event, normalized_public_id, owner_confirmed=owner_confirmed
+        )
 
 
 def add_event_from_suggestion(
     event: EventCreate,
     suggestion_id: int,
     database_url: str | None = None,
+    *,
+    owner_confirmed: bool = False,
 ) -> TrackedEvent:
     ensure_database_schema(database_url)
     normalized_public_id = normalize_public_id(event.public_id)
@@ -352,7 +358,9 @@ def add_event_from_suggestion(
         if suggestion is None or suggestion.status != "pending":
             raise EventWriteError(f"Pending suggestion not found: #{suggestion_id}")
 
-        result = add_event_in_session(session, event, normalized_public_id)
+        result = add_event_in_session(
+            session, event, normalized_public_id, owner_confirmed=owner_confirmed
+        )
         suggestion.status = "converted"
         clear_sender(suggestion)
         session.flush()
@@ -363,6 +371,8 @@ def add_event_in_session(
     session: Session,
     event: EventCreate,
     normalized_public_id: str,
+    *,
+    owner_confirmed: bool,
 ) -> TrackedEvent:
     existing = session.scalar(
         select(models.Event).where(models.Event.public_id == normalized_public_id)
@@ -385,7 +395,7 @@ def add_event_in_session(
     model.public_id = normalized_public_id
     model.status = "monitoring"
     model.recurrence = "annual"
-    model.creation_source = "moderator_direct"
+    model.creation_source = "telegram_owner" if owner_confirmed else "moderator_direct"
     model.removed_at = None
 
     replace_children(model.legacy_ids, [])

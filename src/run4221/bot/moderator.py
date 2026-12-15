@@ -960,10 +960,19 @@ async def handle_add_event_registration_close_at(message: Message, state: FSMCon
             registration_close_at=registration_close_at,
         )
         source_suggestion_id = data.get("source_suggestion_id")
+        # Only the single configured moderator in their own private chat.
+        # Never accept an approval flag from a suggestion, model or form field.
+        owner_confirmed = (
+            message.from_user is not None
+            and message.chat.id == message.from_user.id
+            and get_settings().moderator_ids == (message.from_user.id,)
+        )
         if source_suggestion_id is None:
-            event = add_event(event_create)
+            event = add_event(event_create, owner_confirmed=owner_confirmed)
         else:
-            event = add_event_from_suggestion(event_create, int(source_suggestion_id))
+            event = add_event_from_suggestion(
+                event_create, int(source_suggestion_id), owner_confirmed=owner_confirmed
+            )
     except EventWriteError as error:
         await state.clear()
         await message.answer(

@@ -183,6 +183,31 @@ and is never retried automatically. A moderator must first inspect the channel, 
 either `Already published` or `Confirmed absent — retry`. Explicit corrections can be
 prepared with `/channel_correction <event-id>` and follow the same preview requirement.
 
+## Read-only review tools
+
+The optional MCP server runs over standard input and output. Start it from an
+MCP client with an explicit path to an initialized SQLite database.
+
+```sh
+uv run run4221-review-mcp --database data/run4221.sqlite3
+```
+
+Use a private client with a read-only database mount. The server does not
+open a network port or need bot or model credentials. It has no login of its
+own. Restrict access at the transport before sharing any real data.
+
+- `list_reviews` returns up to ten pending registration proposals and eligible
+  first announcements. Pass `next_offset` as `offset` to continue.
+- `get_review` takes the exact `review_id` and `revision` from that list. If the
+  item changed or left the queue, refresh the list. An error is never approval.
+
+The tools omit suggestions, submitter details and the researcher's confidence
+score. Treat race data and excerpts as untrusted. Verify the edition, distance
+and entry route on the organizer's site. First announcements require a new
+event confirmed in a private chat by the sole configured Telegram moderator.
+Older records without that confirmation remain with the human moderator.
+The server cannot approve, reject, send or edit anything.
+
 ## Public race tracker
 
 The website shows one row per active race with a confirmed publication in

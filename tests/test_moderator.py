@@ -123,6 +123,8 @@ def reset_moderator_engine_state():
 
 
 class FakeMessage:
+    from_user = None
+
     def __init__(self, text: str | None = None, chat_id: int = 100) -> None:
         self.text = text
         self.chat = SimpleNamespace(id=chat_id)
@@ -2332,6 +2334,45 @@ def prepared_add_event_state() -> FakeState:
     return state
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "moderator_ids", "expected"),
+    [(100, (100,), True), (-100, (100,), False), (100, (100, 200), False)],
+)
+@pytest.mark.parametrize("from_suggestion", [True, False])
+def test_announcement_owner_marker_comes_from_private_moderator_chat(
+    monkeypatch, chat_id, moderator_ids, expected, from_suggestion
+) -> None:
+    event = sample_event()
+    message = FakeMessage(text="-", chat_id=chat_id)
+    message.from_user = SimpleNamespace(id=100, username=None)
+    state = prepared_add_event_state()
+    state.data["owner_confirmed"] = not expected
+    if from_suggestion:
+        state.data["source_suggestion_id"] = 42
+    calls = []
+
+    def save(event_create, *args, owner_confirmed):
+        calls.append((args, owner_confirmed))
+        return event
+
+    async def allow(message):
+        return True
+
+    async def no_engine(message):
+        return None
+
+    monkeypatch.setattr(moderator, "require_moderator", allow)
+    monkeypatch.setattr(
+        moderator, "get_settings", lambda: SimpleNamespace(moderator_ids=moderator_ids)
+    )
+    monkeypatch.setattr(moderator, "acquire_engine", no_engine)
+    monkeypatch.setattr(moderator, "add_event", save)
+    monkeypatch.setattr(moderator, "add_event_from_suggestion", save)
+    monkeypatch.setattr(moderator, "list_channel_messages", lambda **kwargs: ())
+    asyncio.run(moderator.handle_add_event_registration_close_at(message, state))
+    assert calls == [((42,) if from_suggestion else (), expected)]
+
+
 def test_ae7_create_event_fires_single_background_refresh(monkeypatch) -> None:
     event = sample_event()
     engine = FakeEngine(
@@ -2351,7 +2392,7 @@ def test_ae7_create_event_fires_single_background_refresh(monkeypatch) -> None:
     monkeypatch.setattr(
         moderator,
         "add_event",
-        lambda event_create: added_events.append(event_create) or event,
+        lambda event_create, **kwargs: added_events.append(event_create) or event,
     )
     monkeypatch.setattr(moderator, "list_channel_messages", lambda **kwargs: ())
     install_engine(monkeypatch, engine)
@@ -2393,7 +2434,7 @@ def test_ae7_background_refresh_failure_keeps_created_event(monkeypatch) -> None
     monkeypatch.setattr(
         moderator,
         "add_event",
-        lambda event_create: added_events.append(event_create) or event,
+        lambda event_create, **kwargs: added_events.append(event_create) or event,
     )
     monkeypatch.setattr(moderator, "list_channel_messages", lambda **kwargs: ())
     install_engine(monkeypatch, engine)
