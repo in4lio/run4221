@@ -5,6 +5,8 @@ import json
 import re
 import sys
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
@@ -26,6 +28,7 @@ from run4221.agent.review_oauth import (
     chatgpt_client,
     create_auth_app,
 )
+from run4221.agent.review_socket import send_decision, start_review_socket
 from run4221.bot import moderator
 from run4221.db.repository import get_proposed_event_update, reject_proposed_event_update
 from tests.test_review_mcp import db, proposal  # noqa: F401
@@ -60,10 +63,12 @@ def test_callback_is_pinned_to_a_single_chatgpt_client():
 
 
 @pytest.fixture
-def auth(tmp_path):
-    path = tmp_path / "auth.sqlite3"
-    with TestClient(create_auth_app(path), base_url=ISSUER, follow_redirects=False) as client:
-        yield path, client
+def auth():
+    # Unix socket paths have a short OS-specific size limit.
+    with TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "auth.sqlite3"
+        with TestClient(create_auth_app(path), base_url=ISSUER, follow_redirects=False) as client:
+            yield path, client
 
 
 def bot_command(
@@ -376,6 +381,7 @@ def moderated(ready, auth):  # noqa: F811
             create_auth_app(path, moderate=True), base_url=ISSUER, follow_redirects=False
         ) as writer,
     ):
+        bridge = mcp.portal.call(start_review_socket, path, events)
         old = reader.post("/token", data=grant_request(path, reader)).json()
         assert mcp_read(mcp, old["access_token"]).status_code == 401
         login = grants.issue_login(path, moderate=True)
@@ -389,7 +395,11 @@ def moderated(ready, auth):  # noqa: F811
         assert "confidence" not in item and snapshot(events) == ["waitlist", "pending", "waitlist"]
         assessment = verdict.model_dump(exclude={"run_id", "checked_at", "review_id", "revision"})
         args = {"decision_ref": item["decision_ref"], "assessment": assessment}
-        yield events, writer, pair, mcp, args
+        try:
+            yield events, writer, pair, mcp, args
+        finally:
+            mcp.portal.call(bridge.close)
+            mcp.portal.call(bridge.wait_closed)
 
 
 def submit(mcp, pair, args):
@@ -470,3 +480,21 @@ def test_no_moderation_over_stdio_or_synthetic_server(tmp_path, monkeypatch):
             main()
     with pytest.raises(ValueError):
         create_server(tmp_path, moderate=True)
+
+
+def test_bot_requires_own_check_of_grant(ready, auth):  # noqa: F811
+    path, reader = auth
+    events, _, verdict = ready
+    pair = reader.post("/token", data=grant_request(path, reader)).json()
+
+    async def verify():
+        assert (await send_decision(path, "missing", verdict, "preview"))["status"] == "unknown"
+        server = await start_review_socket(path, events)
+        async with server:
+            assert path.with_name("status.sock").stat().st_mode & 0o777 == 0o600
+            for value in (pair["access_token"], pair["refresh_token"], "bad"):
+                result = await send_decision(path, value, verdict, "preview")
+                assert result == {"status": "human", "reason": "unauthorized"}
+
+    asyncio.run(verify())
+    assert snapshot(events) == ["waitlist", "pending", "waitlist"]

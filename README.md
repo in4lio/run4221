@@ -234,8 +234,11 @@ The default server cannot approve, reject, send or edit anything.
 ### Optional direct status moderation
 
 Start both the OAuth service and authenticated HTTP MCP server with
-`--moderate` to select the `reviews:moderate` profile. Keep the authorization
-mount read-only in MCP and grant it write access to the event database.
+`--moderate` to select the `reviews:moderate` profile. Keep both database
+directories read-only in MCP. With channel publishing and one moderator
+configured, the bot listens on a private Unix socket beside its authorization
+database. Run MCP as the owner of the authorization file so it can connect.
+The bot verifies the grant again and performs the transaction.
 Keep the bot token and model credentials out of both services. Refresh the
 tool list in the client and reconnect. Old access tokens, refresh tokens and
 read codes cannot grant this permission.

@@ -16,12 +16,12 @@ from pydantic import Field
 
 from run4221.agent import review_queue
 from run4221.agent.review_oauth import MODERATE, ReviewVerifier, review_auth
+from run4221.agent.review_socket import send_decision
 from run4221.agent.submit_review import (
     CHANNEL,
     Assessment,
     Verdict,
     approval_preview,
-    submit_moderated_review,
 )
 
 READ_ONLY = ToolAnnotations(
@@ -103,7 +103,7 @@ def create_server(
             ),
             meta=meta,
         )
-        def submit_review(
+        async def submit_review(
             decision_ref: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{22}$")],
             assessment: Assessment,
         ) -> dict:
@@ -126,7 +126,10 @@ def create_server(
                 checked_at=checked_at,
                 run_id="mcp_" + secrets.token_hex(16),
             )
-            return submit_moderated_review(database, verdict, approved_preview=post)
+            access = get_access_token()
+            if not access or auth_state is None:
+                return {"status": "human", "reason": "unauthorized"}
+            return await send_decision(auth_state, access.token, verdict, post)
 
     return server
 
