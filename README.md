@@ -160,7 +160,14 @@ Once an event is tracked, the bot monitors it in the background. When registrati
 a date changes, a race sells out, or useful new information appears, the system prepares
 an update and publishes it to the channel and website after the required review.
 
-In status-only mode the worker captures the approved source and passes
+Manual `/update_event` checks, post-creation scans and scheduled checks
+use the same registration workflow by default (`RESEARCHER_STATUS_ONLY=true`).
+Creating an event with `/add_event` still extracts its full profile.
+The deployment checks that both services agree on refresh mode, models,
+search limit and output budget. Scheduling is configured independently
+on the worker and can stay enabled during deployment.
+
+In status-only mode the engine captures the approved source and passes
 the tracked event, reviewed URLs and open question directly to the scout.
 The scout can use up to 40% of the output budget. The assessor receives
 the remaining tokens and all eligible captures in one call. If the search

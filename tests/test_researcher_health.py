@@ -5,9 +5,37 @@ from pathlib import Path
 
 import pytest
 
-from run4221.researcher.health import HealthStore, check_researcher_health
+from run4221.researcher.config import ResearcherSettings
+from run4221.researcher.health import HealthStore, check_configured_health, check_researcher_health
 
 NOW = datetime(2026, 8, 31, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("scheduled", "enabled", "active", "healthy"), [
+    (True, True, True, True),
+    (True, True, False, True),
+    (False, False, False, True),
+    (True, False, False, False),
+    (False, True, False, False),
+    (False, False, True, False),
+])
+def test_health_matches_runtime_file(tmp_path, scheduled, enabled, active, healthy):
+    path = tmp_path / "custom.json"
+    env = tmp_path / "worker.env"
+    env.write_text(
+        f"RESEARCHER_SCHEDULE_ENABLED={scheduled}\nRESEARCHER_HEALTH_PATH={path}\n",
+        encoding="utf-8",
+    )
+    settings = ResearcherSettings(_env_file=env, openai_api_key="test-key")
+    store = HealthStore(path)
+    store.initialize(enabled=enabled)
+    if active:
+        store.start_job()
+    if healthy:
+        assert check_configured_health(settings) == store.read()
+    else:
+        with pytest.raises(RuntimeError, match="configured schedule"):
+            check_configured_health(settings)
 
 
 def test_idle_states_are_healthy_and_failed_jobs_remain_visible(tmp_path: Path) -> None:

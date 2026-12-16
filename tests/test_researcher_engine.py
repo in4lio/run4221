@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
 from run4221.db.bootstrap import initialize_database
-from run4221.db.repository import EventCreate, add_event
+from run4221.db.repository import EventCreate, add_event, list_proposed_event_updates
 from run4221.researcher import engine as engine_module
 from run4221.researcher.agent import ResearchAgentJob
+from run4221.researcher.app import ResearcherWorker
 from run4221.researcher.config import ResearcherSettings
 from run4221.researcher.engine import (
     EngineConfigError,
@@ -16,7 +18,10 @@ from run4221.researcher.engine import (
     SourceNotFoundError,
     build_engine,
 )
+from run4221.researcher.registration_status import RegistrationStatusCheck
 from run4221.researcher.service import ResearcherService
+from tests.test_researcher_agent import FakeRunner, fake_result
+from tests.test_researcher_service import snapshot
 
 
 def database_url(tmp_path: Path) -> str:
@@ -205,6 +210,53 @@ def test_refresh_source_without_active_source_fails_closed(
     # "no active source" message and a pydantic ValidationError (a ValueError
     # subclass) has to keep surfacing through the generic failure path.
     assert not issubclass(SourceNotFoundError, ValueError)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_manual_and_scheduled_checks_use_the_same_workflow(tmp_path, monkeypatch, scheduled):
+    database = initialize(tmp_path)
+    quiet_key_injection(monkeypatch)
+    source = "https://official.example/entry"
+    event_id = add_tracked_event(tmp_path, registration_url=source)
+    notice = "Priority entry ended. Standard registration is open."
+    fact = dict(
+        scope="overall", finding="open", evidence_key="E1", fragment_ids=[2],
+        opening_text=None, deadline_text=None, same_event=True, same_edition=True,
+        same_distance=True, standard_public_route=True,
+    )
+    runner = FakeRunner(
+        fake_result({"candidates": []}, output_tokens=350, web_search_calls=1),
+        fake_result({"facts": [fact], "conflicting_status": False, "confidence": 0.96}),
+    )
+
+    async def fetch(url, *, allowed_origin=None):
+        assert url == source
+        return snapshot(url, title="Test Marathon 2027", text=notice, primary_text=notice)
+
+    def offline_service(**kwargs):
+        kwargs["agent"].runner = runner
+        return ResearcherService(fetch_snapshot=fetch, **kwargs)
+
+    monkeypatch.setattr(engine_module, "ResearcherService", offline_service)
+    # The bot previously omitted this flag while the worker set it explicitly.
+    monkeypatch.delenv("RESEARCHER_STATUS_ONLY", raising=False)
+    if scheduled:
+        worker = ResearcherWorker(settings(tmp_path, schedule_enabled=True, status_only=True))
+        worker.initialize_health()
+        assert asyncio.run(worker.run_cycle()).attempted == 1
+    else:
+        engine = build_engine(settings(tmp_path, schedule_enabled=False))
+        asyncio.run(engine.refresh_source(event_id))
+
+    scout, assessor = runner.calls
+    assert scout["starting_agent"].model_settings.max_tokens == 800
+    assert assessor["starting_agent"].model_settings.max_tokens == 1650
+    assert assessor["starting_agent"].output_type is RegistrationStatusCheck
+    evidence = json.loads(assessor["input"].split("\n", 1)[1])["evidence"]
+    assert evidence[0]["fragments"]["2"].strip() == "Standard registration is open."
+    [proposal] = list_proposed_event_updates(database_url=database)
+    assert proposal.proposed_fields == {"registration_status": "open"}
+    assert any(line.endswith(" | Standard registration is open.") for line in proposal.evidence)
 
 
 def test_build_service_runs_schema_creation_once_per_engine(

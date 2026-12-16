@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import os
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -26,7 +25,7 @@ from run4221.researcher.artifacts import (
 )
 from run4221.researcher.config import ResearcherSettings, load_researcher_prompt
 from run4221.researcher.engine import ResearchEngine, SourceNotFoundError, build_engine
-from run4221.researcher.health import HealthStore, check_researcher_health
+from run4221.researcher.health import HealthStore, check_configured_health
 from run4221.researcher.lock import ProcessLock
 from run4221.researcher.schemas import ResearchBudget, ResearchRunStatus, RunOutcome, RunState
 from run4221.researcher.service import (
@@ -351,9 +350,7 @@ async def async_main(argv: list[str] | None = None) -> int:
     parser = _argument_parser()
     args = parser.parse_args(argv)
     if args.health:
-        path = os.getenv("RESEARCHER_HEALTH_PATH", "data/researcher_health.json")
-        stale = int(os.getenv("RESEARCHER_HEALTH_STALE_AFTER_SECONDS", "180"))
-        check_researcher_health(path, stale_after_seconds=stale)
+        check_configured_health(ResearcherSettings())
         return 0
     if args.once != bool(args.event_id):
         parser.error("--once and --event-id must be used together")

@@ -51,7 +51,9 @@ class ResearcherSettings(BaseSettings):
     )
     model: str = Field(default=DEFAULT_RESEARCH_MODEL, min_length=1)
     separate_status_check: bool = False
-    status_only: bool = False
+    # Both the Telegram engine and the scheduled worker refresh registration.
+    # Creating a new event still uses the separate profile assessment.
+    status_only: bool = True
     status_model: str | None = Field(default=None, min_length=1)
     schedule_enabled: bool = False
     schedule_event_id: str | None = Field(default=None, min_length=1)

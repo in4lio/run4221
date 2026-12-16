@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import uuid4
 
 from run4221.researcher.artifacts import fsync_directory
+from run4221.researcher.config import ResearcherSettings
 
 WorkerMode = Literal["paused", "enabled"]
 WorkerActivity = Literal["idle", "active"]
@@ -169,11 +170,20 @@ def _parse_timestamp(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def check_configured_health(settings: ResearcherSettings) -> WorkerHealth:
+    state = check_researcher_health(
+        settings.health_path, stale_after_seconds=settings.health_stale_after_seconds
+    )
+    expected_mode = "enabled" if settings.schedule_enabled else "paused"
+    if state.mode != expected_mode or (state.mode == "paused" and state.activity != "idle"):
+        raise RuntimeError("Researcher activity does not match the configured schedule.")
+    return state
+
+
 def main() -> None:
-    path = os.getenv("RESEARCHER_HEALTH_PATH", "data/researcher_health.json")
-    stale = int(os.getenv("RESEARCHER_HEALTH_STALE_AFTER_SECONDS", "180"))
-    check_researcher_health(path, stale_after_seconds=stale)
-    print("run4221 researcher health check passed")
+    state = check_configured_health(ResearcherSettings())
+    print(f"run4221 researcher health check passed ({state.mode}/{state.activity})")
+    print(f"researcher_consecutive_failures={state.consecutive_failures}")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -235,6 +236,7 @@ def test_example_keeps_researcher_paused_with_a_dedicated_credential() -> None:
     assert "RESEARCHER_ENV_FILE=./private/runtime/researcher.env" in example
     assert "RESEARCHER_OPENAI_API_KEY=" in example
     assert "RESEARCHER_SCHEDULE_ENABLED=false" in example
+    assert "RESEARCHER_STATUS_ONLY=true" in example
     assert "RESEARCHER_RENDERING_ENABLED=false" in example
     assert "AI_EXTRACTOR_PROVIDER" not in example
     assert "OPENAI_EXTRACT_MODEL" not in example
@@ -372,6 +374,63 @@ def test_bootstrap_reset_failure_restores_backup_and_restarts_services(
     assert "docker compose up -d --no-build --wait --wait-timeout 90" in log
 
 
+@pytest.mark.parametrize(
+    "schedule,bot_status,rendering,busy,success",
+    [
+        ("true", "true", "false", False, True),
+        ("false", "true", "false", False, True),
+        ("true", "false", "false", False, False),
+        ("true", "true", "true", False, False),
+        ("true", "true", "false", True, False),
+    ],
+)
+def test_deploy_checks_both_services_before_stopping_monitoring(
+    tmp_path, schedule, bot_status, rendering, busy, success,
+):
+    script = remote_script(
+        read_project_file(".github/workflows/deploy.yml"), "Deploy selected commit"
+    )
+    docker_stub = """
+    echo "docker $*" >> "$CALL_LOG"
+    case "$*" in
+      "compose config --services") printf 'bot\\nresearcher\\n' ;;
+      "compose ps -q researcher") echo "worker" ;;
+      "inspect "*) echo "previous-image" ;;
+      "compose run "*"python -c"*"import json"*)
+        if [[ "$*" == *"--no-deps bot "* ]]; then
+          export RESEARCHER_STATUS_ONLY="$BOT_STATUS" RESEARCHER_SCHEDULE_ENABLED=false
+        fi
+        "$PYTHON" -c "${!#}" || exit 1 ;;
+      "compose exec "*"python -c"*"HealthStore"*)
+        if [[ "$BUSY" == "yes" ]]; then exit 1; fi ;;
+    esac
+    exit 0
+    """
+    result = run_remote_script(
+        script,
+        tmp_path,
+        docker_stub=textwrap.dedent(docker_stub),
+        git_stub='if [[ "$*" == "rev-parse HEAD" ]]; then echo old; fi',
+        extra_env={
+            "DEPLOY_SHA": "new",
+            "PYTHON": sys.executable,
+            "BOT_STATUS": bot_status,
+            "BUSY": "yes" if busy else "no",
+            "RESEARCHER_OPENAI_API_KEY": "test-key",
+            "RESEARCHER_SCHEDULE_ENABLED": schedule,
+            "RESEARCHER_STATUS_ONLY": "true",
+            "RESEARCHER_RENDERING_ENABLED": rendering,
+        },
+    )
+    log = read_call_log(tmp_path)
+    assert (result.returncode == 0) == success, result.stderr
+    assert ("compose stop researcher" in log) == success
+    assert ("compose up -d" in log) == success
+    if success:
+        assert log.index("while store.read()") < log.index("compose stop researcher")
+        assert "run4221.researcher.health" in log
+
+
 def test_deploy_rollback_without_previous_image_leaves_stack_stopped(
     tmp_path: Path,
 ) -> None:
@@ -383,7 +442,8 @@ def test_deploy_rollback_without_previous_image_leaves_stack_stopped(
     echo "docker $*" >> "$CALL_LOG"
     case "$*" in
       "compose config --services") printf 'bot\\nresearcher\\n' ;;
-      "compose up -d --build --no-deps --wait --wait-timeout 90 bot") exit 1 ;;
+      "compose run "*"python -c"*"import json"*) echo "matching" ;;
+      "compose up -d --no-build --no-deps --wait --wait-timeout 90 bot") exit 1 ;;
     esac
     exit 0
     """
@@ -406,5 +466,5 @@ def test_deploy_rollback_without_previous_image_leaves_stack_stopped(
     assert result.returncode != 0
     assert "No previous bot image to roll back to;" in result.stderr
     log = read_call_log(tmp_path)
-    assert "docker compose up -d --build --no-deps --wait --wait-timeout 90 bot" in log
+    assert "docker compose up -d --no-build --no-deps --wait --wait-timeout 90 bot" in log
     assert "docker compose up -d --no-build --remove-orphans" not in log

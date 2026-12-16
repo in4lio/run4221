@@ -112,8 +112,22 @@ jobs:
           docker compose run --rm -T --interactive=false --build bot uv run python -m run4221.health
           docker compose run --rm -T --interactive=false --build --no-deps researcher \
             uv run run4221-researcher --check-config
-          docker compose run --rm -T --interactive=false --no-deps researcher uv run python -c \
-            'from run4221.researcher.config import ResearcherSettings; s = ResearcherSettings(); assert not s.schedule_enabled and not s.rendering_enabled, "researcher must deploy ready-paused"'
+          # Compare the effective refresh settings without sharing runtime files or keys.
+          refresh_settings='
+          import json
+          from run4221.researcher.config import ResearcherSettings
+          s = ResearcherSettings()
+          if s.rendering_enabled:
+              raise SystemExit("Rendering must remain disabled")
+          print(json.dumps([s.status_only, s.model, s.status_model or s.model,
+                            s.max_web_searches_per_job, s.max_output_tokens_per_job]))
+          '
+          worker_refresh="$(docker compose run --rm -T --interactive=false --no-deps researcher uv run python -c "$refresh_settings")"
+          bot_refresh="$(docker compose run --rm -T --interactive=false --no-deps bot uv run python -c "$refresh_settings")"
+          if [[ -z "$worker_refresh" || "$worker_refresh" != "$bot_refresh" ]]; then
+            echo "Bot and researcher must use the same refresh mode, models and search/output limits." >&2
+            false
+          fi
           docker compose run --rm -T --interactive=false --no-deps bot uv run python -c '
           from run4221.researcher.engine import build_engine
           try:
@@ -126,15 +140,27 @@ jobs:
               )
           print("bot engine config ok")
           '
+          if [[ -n "$previous_researcher_container" ]]; then
+            docker compose exec -T --interactive=false researcher uv run python -c '
+          import time
+          from run4221.researcher.config import ResearcherSettings
+          from run4221.researcher.health import HealthStore
+          settings = ResearcherSettings()
+          store = HealthStore(settings.health_path)
+          deadline = time.monotonic() + settings.max_wall_time_seconds_per_job
+          while store.read().activity == "active":
+              if time.monotonic() >= deadline:
+                  raise SystemExit("Researcher is still busy. Retry deployment after this job.")
+              time.sleep(2)
+          '
+          fi
           service_replaced=true
           docker compose stop researcher
-          docker compose up -d --build --no-deps --wait --wait-timeout 90 bot
+          docker compose up -d --no-build --no-deps --wait --wait-timeout 90 bot
           docker compose exec -T --interactive=false bot uv run python -m run4221.health
-          docker compose up -d --build --remove-orphans --wait --wait-timeout 90
+          docker compose up -d --no-build --remove-orphans --wait --wait-timeout 90
           docker compose ps
           docker compose exec -T --interactive=false bot uv run python -m run4221.health
           docker compose exec -T --interactive=false researcher uv run python -m run4221.researcher.health
-          docker compose exec -T --interactive=false researcher uv run python -c \
-            'import json; state = json.load(open("data/researcher_health.json", encoding="utf-8")); assert state["mode"] == "paused" and state["activity"] == "idle"; print("researcher_consecutive_failures=" + str(state["consecutive_failures"]))'
           trap - ERR
           REMOTE
