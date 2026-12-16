@@ -390,6 +390,9 @@ def moderated(ready, auth):  # noqa: F811
         bridge = mcp.portal.call(start_review_socket, path, events)
         old = reader.post("/token", data=grant_request(path, reader)).json()
         assert mcp_read(mcp, old["access_token"]).status_code == 200
+        catalogue = mcp_read(mcp, old["access_token"], "list_events", query="Berlin")
+        assert catalogue.status_code == 200
+        assert "berlin.42" in catalogue.text and "decision_ref" not in catalogue.text
         detail = mcp_read(
             mcp,
             old["access_token"],

@@ -83,6 +83,7 @@ Public:
 - `/search_events` - search tracked events
 - `/show_event` - show event details
 - `/suggest` - suggest a new event for tracking
+- `/cancel` - cancel the current dialog
 
 Moderator:
 
@@ -108,6 +109,12 @@ Moderator:
 - `/next_suggestion` - show the oldest pending suggestion
 - `/reject_suggestion` - reject a pending suggestion
 - `/show_suggestion` - show one pending suggestion
+
+The sole moderator also sees these commands in the private chat when review access is enabled.
+
+- `/review_login` - get a read-only ChatGPT access code
+- `/review_moderate` - get a ChatGPT moderation access code
+- `/review_revoke` - revoke ChatGPT access and invalidate login codes
 
 
 ## General Workflow
@@ -219,6 +226,13 @@ form `https://chatgpt.com/connector/oauth/<id>`, set `REVIEW_CHATGPT_CALLBACK_ID
 to that exact ID in both the authorization service and the review MCP server.
 Leave it unset for the stable callback. Revoke before changing the client.
 
+- `list_events` reads the approved catalogue, including tracked races with no
+  pending review. Use `query` for name, city, country, alias or public ID and
+  optionally filter by `distance` (`marathon` or `half_marathon`). Follow
+  `next_offset` as `offset` until null. Pages contain up to 25 races in date
+  order. To find all tracked distances after matching an alias, repeat the
+  search with the returned city name and no distance filter. The catalogue
+  cannot prove current registration availability.
 - `list_reviews` returns up to ten pending registration proposals and eligible
   first announcements. Pass `next_offset` as `offset` to continue.
 - `get_review` takes the exact `review_id` and `revision` from that list. If the
@@ -254,6 +268,9 @@ single-use `decision_ref`. Review the exact text and verify the edition,
 distance and general entry route on the organizer's site. Call `submit_review`
 with that reference and an `assessment` containing the decision, independent
 confidence, official URLs, reason and whether the evidence is unambiguous.
+Each citation must use HTTPS on the organizer's host or match the exact
+approved registration URL for that race. A shared registration platform
+does not authorize links to other pages on that platform.
 References expire after one hour or when the session or server changes.
 
 Both scores must be at least 0.90. Submit `human` if unsure. Low scores and

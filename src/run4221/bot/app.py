@@ -50,7 +50,9 @@ async def main() -> None:
     dispatcher.include_router(moderator_router)
     dispatcher.include_router(fallback_router)
 
-    await configure_bot_commands(bot, settings.moderator_ids)
+    await configure_bot_commands(
+        bot, settings.moderator_ids, review_enabled=settings.review_auth_db is not None
+    )
     logging.getLogger(__name__).info("Starting %s in polling mode", settings.telegram_bot_username)
     tasks = []
     recipient = settings.suggestion_alert_recipient

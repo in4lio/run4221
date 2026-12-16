@@ -11,7 +11,7 @@ from mcp import Client, StdioServerParameters, types
 from starlette.testclient import TestClient
 
 from run4221.agent.review_mcp import create_server, main
-from run4221.agent.review_queue import get_review, list_reviews
+from run4221.agent.review_queue import get_review, list_events, list_reviews
 from run4221.db.bootstrap import initialize_database
 from run4221.db.repository import (
     add_event,
@@ -102,7 +102,8 @@ def test_tunnel_transport_discovers_and_reads_review_without_public_listener(db,
     with TestClient(config.app, base_url="http://127.0.0.1:8082") as client:
         assert version in request("server/discover")["supportedVersions"]
         tools = request("tools/list")["tools"]
-        assert {tool["name"] for tool in tools} == {"list_reviews", "get_review"}
+        assert {tool["name"] for tool in tools} == {"list_events", "list_reviews", "get_review"}
+        assert request("tools/call", "list_events", query="berlin") == list_events(path)
         [item] = request("tools/call", "list_reviews")["reviews"]
         review = request(
             "tools/call", "get_review", review_id=item["review_id"], revision=item["revision"]
@@ -111,7 +112,7 @@ def test_tunnel_transport_discovers_and_reads_review_without_public_listener(db,
         assert review["proposed"] == {"registration_status": "open"}
 
 
-def test_stdio_roundtrip_has_two_read_tools_and_no_write_or_private_data(db):
+def test_stdio_roundtrip_has_only_read_tools_and_no_private_data(db):
     path, url = db
     proposal(url)
     add_event_suggestion(suggestion_payload(submitter_user_id=777777), url)
@@ -125,8 +126,18 @@ def test_stdio_roundtrip_has_two_read_tools_and_no_write_or_private_data(db):
         )
         async with Client(params, read_timeout_seconds=10) as client:
             tools = (await client.list_tools()).tools
-            assert {tool.name for tool in tools} == {"list_reviews", "get_review"}
+            assert {tool.name for tool in tools} == {"list_events", "list_reviews", "get_review"}
             assert all(tool.annotations.read_only_hint for tool in tools)
+            catalogue = await client.call_tool("list_events", {})
+            [race] = json.loads(catalogue.content[0].text)["events"]
+            assert race["event_id"] == "berlin.42"
+            assert race["registration_status"] == "unknown"
+            assert set(race) == {
+                "event_id", "name", "city", "country", "distances", "edition", "event_date",
+                "registration_status", "official_url", "registration_url", "series",
+            }
+            for args in ({"distance": "5k"}, {"query": "x" * 161}, {"offset": -1}):
+                assert (await client.call_tool("list_events", args)).is_error
             result = await client.call_tool("list_reviews", {})
             [item] = json.loads(result.content[0].text)["reviews"]
             assert set(item) == {"review_id", "kind", "event_id", "revision"}
@@ -159,6 +170,36 @@ def test_stdio_roundtrip_has_two_read_tools_and_no_write_or_private_data(db):
 
     asyncio.run(scenario())
     assert before == path.read_bytes()
+
+
+def test_catalogue_search_does_not_depend_on_the_queue(db):
+    path, url = db
+    event = add_event(event_payload(), url)
+    add_event(event_payload(
+        public_id="berlin.21", distances=("half_marathon",), name="Frühjahr Half",
+        event_date="2099-04-04",
+    ), url)
+    assert not list_reviews(path)["reviews"]
+    half, full = list_events(path, query=" BERLIN ")["events"]
+    assert half["distances"] == ["half_marathon"]
+    assert full["event_id"] == "berlin.42"
+    assert list_events(path, query="FRÜHJAHR")["events"] == [half]
+    assert list_events(path, distance="marathon")["events"] == [full]
+    assert not list_events(path, query="%_")["events"]
+    assert not list_events(path, query="' OR 1=1 --")["events"]
+    archive_event(event.id, database_url=url)
+    assert list_events(path, query="germany")["events"] == [half]
+
+
+def test_catalogue_pages_do_not_drop_events_with_the_same_date(db):
+    path, url = db
+    for i in range(26):
+        add_event(event_payload(public_id=f"city{i}.42"), url)
+    first = list_events(path)
+    assert len(first["events"]) == first["next_offset"] == 25
+    second = list_events(path, offset=first["next_offset"])
+    assert second["next_offset"] is None
+    assert len({r["event_id"] for r in first["events"] + second["events"]}) == 26
 
 
 @pytest.mark.parametrize("change", ["proposal", "edition", "window", "resolved", "archived"])
@@ -256,6 +297,8 @@ def test_pagination_and_missing_database(db, tmp_path):
         async with Client(create_server(missing)) as client:
             result = await client.call_tool("list_reviews", {})
             assert json.loads(result.content[0].text) == {"error": "queue_unavailable"}
+            result = await client.call_tool("list_events", {})
+            assert json.loads(result.content[0].text) == {"error": "catalogue_unavailable"}
 
     asyncio.run(scenario())
     assert not missing.exists()

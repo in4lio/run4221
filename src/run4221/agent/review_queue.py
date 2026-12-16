@@ -55,13 +55,54 @@ ORDER BY i.created_at, i.review_id LIMIT :count OFFSET :start
 """
 
 
-def _read(db: Path, *, review_id: str | None, start: int, count: int) -> list[sqlite3.Row]:
+def _query(db: Path, sql: str, params: dict) -> list[sqlite3.Row]:
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        return conn.execute(
-            _PENDING, {"review_id": review_id, "start": start, "count": count}
-        ).fetchall()
+        conn.create_function("casefold", 1, str.casefold)
+        return conn.execute(sql, params).fetchall()
+
+
+def _read(db: Path, *, review_id: str | None, start: int, count: int) -> list[sqlite3.Row]:
+    return _query(db, _PENDING, {"review_id": review_id, "start": start, "count": count})
+
+
+def list_events(
+    db: Path, *, query: str = "", distance: str | None = None, offset: int = 0
+) -> dict:
+    """Return approved catalogue data independently of the moderation queue."""
+    if offset < 0:
+        raise ValueError("Invalid offset")
+    rows = _query(
+        db,
+        """
+        SELECT e.public_id AS event_id, e.canonical_name AS name, e.city, e.country,
+               e.distances, ed.edition_label AS edition, e.next_event_date AS event_date,
+               e.registration_status, e.official_url, e.registration_url,
+               (SELECT json_group_array(name) FROM (
+                    SELECT c.name FROM event_collection_members cm
+                    JOIN event_collections c ON c.slug=cm.collection_slug
+                    WHERE cm.event_id=e.id AND c.active ORDER BY cm.sort_order, c.slug
+               )) AS series
+        FROM events e
+        LEFT JOIN event_editions ed ON ed.event_id=e.id AND ed.id=e.current_edition_id
+        WHERE e.removed_at IS NULL AND e.status='monitoring'
+          AND (:q='' OR instr(casefold(e.public_id), :q) OR instr(casefold(e.canonical_name), :q)
+               OR instr(casefold(e.city), :q) OR instr(casefold(e.country), :q)
+               OR EXISTS (SELECT 1 FROM event_search_keywords k
+                          WHERE k.event_id=e.id AND instr(casefold(k.keyword), :q)))
+          AND (:distance IS NULL OR EXISTS (
+              SELECT 1 FROM json_each(e.distances) WHERE value=:distance))
+        ORDER BY e.next_event_date IS NULL, e.next_event_date, e.public_id
+        LIMIT 26 OFFSET :offset
+        """,
+        {"q": query.strip().casefold(), "distance": distance, "offset": offset},
+    )
+    events = [
+        {**row, "distances": json.loads(row["distances"]), "series": json.loads(row["series"])}
+        for row in rows[:25]
+    ]
+    return {"events": events, "next_offset": offset + 25 if len(rows) > 25 else None}
 
 
 def _summary(row: sqlite3.Row) -> dict:

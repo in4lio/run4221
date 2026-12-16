@@ -104,6 +104,20 @@ def _host(url: str) -> str | None:
     return None
 
 
+def _official_source(url: str, host: str, registration_url: str | None) -> bool:
+    source_host = _host(url)
+    if not source_host:
+        return False
+    if source_host == host:
+        return True
+    # A shared entry provider may serve unrelated races on the same host.
+    # Trust only the approved page, including its query and any hash route.
+    if not registration_url or not _host(registration_url):
+        return False
+    source, approved = urlsplit(url), urlsplit(registration_url)
+    return source._replace(path=source.path or "/") == approved._replace(path=approved.path or "/")
+
+
 def _check(session: Session, verdict: Verdict) -> models.ProposedEventUpdate:
     item = current_review(session, verdict.review_id, verdict.revision)
     if "error" in item:
@@ -140,7 +154,10 @@ def _check(session: Session, verdict: Verdict) -> models.ProposedEventUpdate:
         or not evidence["sources"]
         or not host
         or not verdict.official_urls
-        or any(_host(url) != host for url in verdict.official_urls)
+        or not all(
+            _official_source(url, host, item["approved"]["registration_url"])
+            for url in verdict.official_urls
+        )
     ):
         raise ManualReview("insufficient_evidence")
     return update

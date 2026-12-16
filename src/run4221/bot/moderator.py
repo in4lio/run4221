@@ -367,10 +367,10 @@ async def handle_review_access(message: Message, command: CommandObject) -> None
     moderate = command.command == "review_moderate"
     code = review_access.issue_login(settings.review_auth_db, moderate=moderate)
     permission = (
-        "This allows ChatGPT to review pending changes, approve or reject registration "
+        "This allows ChatGPT to read tracked events and reviews, approve or reject registration "
         "statuses and queue standard posts to @run4221 for up to 30 days. "
         "Both scores must be at least 0.90. "
-        if moderate else "This grants read access to pending reviews for up to 30 days. "
+        if moderate else "This grants read access to tracked events and reviews for up to 30 days. "
     )
     await message.answer(
         "<b>ChatGPT review access</b>\n\n"

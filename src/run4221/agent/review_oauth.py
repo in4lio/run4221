@@ -207,7 +207,8 @@ async def authorize(request: Request):
         if moderate:
             title = "Allow ChatGPT to moderate registration changes?"
             detail = (
-                "For up to 30 days, ChatGPT can read pending reviews and approve or reject "
+                "For up to 30 days, ChatGPT can read tracked events and pending reviews, "
+                "and approve or reject "
                 "registration status changes. Approval queues a standard public post to "
                 "@run4221 and updates run4221.com after publication. Both scores must be "
                 "at least 0.90. ChatGPT cannot add events, change dates or write custom posts."
@@ -216,7 +217,7 @@ async def authorize(request: Request):
         else:
             title = "Allow ChatGPT to read pending reviews?"
             detail = (
-                "ChatGPT can read proposed registration changes and eligible announcement "
+                "ChatGPT can read tracked events, proposed changes and eligible announcement "
                 "drafts for up to 30 days. It cannot edit events, make decisions or publish posts."
             )
             command, button = "/review_login", "Allow read access"

@@ -6,10 +6,10 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from run4221.bot.auth import is_moderator_account
-from run4221.bot.commands import set_moderator_commands_for_chat
+from run4221.bot.commands import REVIEW_COMMANDS, set_moderator_commands_for_chat
 from run4221.bot.formatting import (
     format_event_card,
     format_event_detail,
@@ -25,6 +25,7 @@ from run4221.bot.keyboards import (
     remove_dialog_keyboard,
 )
 from run4221.bot.prompts import waiting_prompt
+from run4221.config import get_settings
 from run4221.events import (
     TrackedEvent,
     find_event,
@@ -88,50 +89,36 @@ def public_discovery_keyboard() -> InlineKeyboardMarkup:
 
 @router.message(CommandStart())
 async def handle_start(message: Message) -> None:
-    include_moderator = message_is_moderator(message)
-    await ensure_moderator_command_menu(message, include_moderator=include_moderator)
-    await message.answer(format_start_text(include_moderator=include_moderator))
+    await send_help(message, message.from_user, welcome=True)
 
 
 @router.message(Command("help"))
 async def handle_help(message: Message) -> None:
-    include_moderator = message_is_moderator(message)
-    await ensure_moderator_command_menu(message, include_moderator=include_moderator)
-    await message.answer(format_help_text(include_moderator=include_moderator))
+    await send_help(message, message.from_user)
 
 
-def message_is_moderator(message: Message) -> bool:
-    user = getattr(message, "from_user", None)
-    if user is None:
-        return False
-
-    return is_moderator_account(user.id, user.username)
-
-
-async def ensure_moderator_command_menu(
-    message: Message,
-    *,
-    include_moderator: bool,
-) -> None:
-    if not include_moderator:
-        return
-
-    try:
-        await set_moderator_commands_for_chat(message.bot, message.chat.id)
-    except TelegramAPIError as error:
-        logger.warning("Could not set moderator command menu: %s", error)
-
-
-def format_start_text(*, include_moderator: bool) -> str:
-    return "\n\n".join(
-        [
-            START_WELCOME,
-            format_help_text(include_moderator=include_moderator),
-        ]
+async def send_help(message: Message, user: User | None, *, welcome: bool = False) -> None:
+    moderator = (
+        user is not None and not user.is_bot and message.chat.type == "private"
+        and message.chat.id == user.id and is_moderator_account(user.id, user.username)
     )
+    review = False
+    if moderator:
+        settings = get_settings()
+        review = (
+            settings.review_auth_db is not None and settings.moderator_ids == (message.chat.id,)
+        )
+        try:
+            await set_moderator_commands_for_chat(
+                message.bot, message.chat.id, include_review=review
+            )
+        except TelegramAPIError as error:
+            logger.warning("Could not set moderator command menu: %s", error)
+    text = format_help_text(include_moderator=moderator, include_review=review)
+    await message.answer(f"{START_WELCOME}\n\n{text}" if welcome else text)
 
 
-def format_help_text(*, include_moderator: bool) -> str:
+def format_help_text(*, include_moderator: bool, include_review: bool = False) -> str:
     lines = [
         "I can help you track marathon and half marathon registration openings. "
         "Content is managed by AI agents, with public updates posted in "
@@ -140,6 +127,7 @@ def format_help_text(*, include_moderator: bool) -> str:
         "",
         "You can control me by sending these commands:",
         "",
+        "/start - start the bot",
         "/help - show this help",
         "",
         "/list_events - list tracked events",
@@ -150,6 +138,7 @@ def format_help_text(*, include_moderator: bool) -> str:
         "/show_event &lt;event_id&gt; - show event details, e.g. <i>berlin.42</i>",
         "",
         "/suggest - suggest a new event for tracking",
+        "/cancel - cancel the current dialog",
     ]
 
     if include_moderator:
@@ -159,6 +148,8 @@ def format_help_text(*, include_moderator: bool) -> str:
                 "<b>Management</b>",
                 "",
                 "/todo - show pending work",
+                "/channel_drafts - review channel drafts and delivery failures",
+                "/channel_correction &lt;event_id&gt; - prepare a correction draft",
                 "",
                 "<b>Events</b>",
                 "/add_event &lt;url&gt; - add event from URL, "
@@ -188,6 +179,9 @@ def format_help_text(*, include_moderator: bool) -> str:
                 "/show_suggestion &lt;suggestion_id&gt; - show pending suggestion, e.g. <i>#1</i>",
             ]
         )
+        if include_review:
+            lines.extend(["", "<b>ChatGPT review access</b>"])
+            lines.extend(f"/{c.command} - {c.description}" for c in REVIEW_COMMANDS)
     return "\n".join(lines)
 
 
@@ -372,19 +366,9 @@ async def handle_cancel_callback(callback: CallbackQuery, state: FSMContext) -> 
 
 @router.callback_query(F.data == HELP_CALLBACK)
 async def handle_help_callback(callback: CallbackQuery) -> None:
-    include_moderator = is_moderator_account(
-        callback.from_user.id,
-        callback.from_user.username,
-    )
-    if callback.message is not None:
-        await ensure_moderator_command_menu(
-            callback.message,
-            include_moderator=include_moderator,
-        )
-
     await callback.answer()
     if callback.message is not None:
-        await callback.message.answer(format_help_text(include_moderator=include_moderator))
+        await send_help(callback.message, callback.from_user)
 
 
 @router.callback_query(F.data == PUBLIC_LIST_EVENTS_CALLBACK)

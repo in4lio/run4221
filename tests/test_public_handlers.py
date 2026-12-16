@@ -10,6 +10,7 @@ from tests.seed_fixtures import sample_seed_events
 
 class FakeMessage:
     def __init__(self, text: str = "") -> None:
+        self.from_user = None
         self.text = text
         self.answers: list[str] = []
         self.answer_kwargs: list[dict] = []
@@ -231,7 +232,7 @@ def test_help_text_includes_moderator_commands_for_moderators() -> None:
     assert "<b>Moderator Events</b>" not in moderator_help
     assert "<b>Moderator Queues</b>" not in moderator_help
     assert "<b>Guided Flows</b>" not in moderator_help
-    assert "/cancel - cancel current guided flow" not in moderator_help
+    assert "/cancel - cancel the current dialog" in moderator_help
     assert "/add_event &lt;url&gt; - add event from URL" in moderator_help
     assert "https://example[.]com/race" in moderator_help
     assert "https://example.com/race" not in moderator_help

@@ -119,6 +119,45 @@ def test_rejection_does_not_change_race_or_prepare_news(ready):
     assert snapshot(path) == ["waitlist", "rejected", "waitlist"]
 
 
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_approved_registration_page_is_independent_of_organizer_host(ready, decision):
+    path, _, v = ready
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("update events set registration_url='https://entries.example/'")
+        db.commit()
+    [item] = list_reviews(path)["reviews"]
+    v = v.model_copy(update={
+        "revision": item["revision"], "decision": decision,
+        "official_urls": ["https://entries.example", "https://example.com/news"],
+    })
+    preview = submit_review(path, v)
+    assert preview["status"] == "preview"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("update events set registration_url='https://entries.example/other'")
+        db.commit()
+    assert submit_review(path, v, permit=preview["fingerprint"])["status"] == "human"
+    assert snapshot(path) == ["waitlist", "pending", "waitlist"]
+
+
+@pytest.mark.parametrize("other", [
+    "https://entries.example/other?race=1", "https://entries.example/run?race=2",
+    "https://entries.example/run?race=1#/other", "http://entries.example/run?race=1",
+    "https://entries.example:8443/run?race=1",
+])
+def test_shared_platform_does_not_authorize_another_race(ready, other):
+    path, _, v = ready
+    approved = "https://entries.example/run?race=1"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("update events set registration_url=?", (approved,))
+        db.commit()
+    [item] = list_reviews(path)["reviews"]
+    v = v.model_copy(update={"revision": item["revision"], "official_urls": [approved]})
+    assert submit_review(path, v)["status"] == "preview"
+    mixed = v.model_copy(update={"official_urls": [approved, other]})
+    assert submit_review(path, mixed)["reason"] == "insufficient_evidence"
+    assert snapshot(path) == ["waitlist", "pending", "waitlist"]
+
+
 @pytest.mark.parametrize(
     "changes",
     [

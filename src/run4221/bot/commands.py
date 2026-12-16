@@ -11,6 +11,7 @@ PUBLIC_COMMANDS = (
     BotCommand(command="search_events", description="Search tracked events"),
     BotCommand(command="show_event", description="Show event details"),
     BotCommand(command="suggest", description="Suggest an event for tracking"),
+    BotCommand(command="cancel", description="Cancel the current dialog"),
 )
 
 MODERATOR_COMMANDS = (
@@ -34,7 +35,12 @@ MODERATOR_COMMANDS = (
     BotCommand(command="next_suggestion", description="Show oldest pending suggestion"),
     BotCommand(command="reject_suggestion", description="Reject pending suggestion"),
     BotCommand(command="show_suggestion", description="Show pending suggestion"),
-    BotCommand(command="cancel", description="Cancel guided flow"),
+)
+
+REVIEW_COMMANDS = (
+    BotCommand(command="review_login", description="Get a read-only ChatGPT access code"),
+    BotCommand(command="review_moderate", description="Get a ChatGPT moderation access code"),
+    BotCommand(command="review_revoke", description="Revoke ChatGPT access and all login codes"),
 )
 
 
@@ -42,18 +48,24 @@ def public_bot_commands() -> list[BotCommand]:
     return list(PUBLIC_COMMANDS)
 
 
-def moderator_bot_commands() -> list[BotCommand]:
-    return [*PUBLIC_COMMANDS, *MODERATOR_COMMANDS]
+def moderator_bot_commands(*, include_review: bool = False) -> list[BotCommand]:
+    return [*PUBLIC_COMMANDS, *MODERATOR_COMMANDS, *(REVIEW_COMMANDS if include_review else ())]
 
 
-async def configure_bot_commands(bot: Bot, moderator_ids: tuple[int, ...] = ()) -> None:
+async def configure_bot_commands(
+    bot: Bot, moderator_ids: tuple[int, ...] = (), *, review_enabled: bool = False
+) -> None:
     await bot.set_my_commands(public_bot_commands())
     for moderator_id in moderator_ids:
-        await set_moderator_commands_for_chat(bot, moderator_id)
+        await set_moderator_commands_for_chat(
+            bot, moderator_id, include_review=review_enabled and len(moderator_ids) == 1
+        )
 
 
-async def set_moderator_commands_for_chat(bot: Bot, chat_id: int | str) -> None:
+async def set_moderator_commands_for_chat(
+    bot: Bot, chat_id: int | str, *, include_review: bool = False
+) -> None:
     await bot.set_my_commands(
-        moderator_bot_commands(),
+        moderator_bot_commands(include_review=include_review),
         scope=BotCommandScopeChat(chat_id=chat_id),
     )
