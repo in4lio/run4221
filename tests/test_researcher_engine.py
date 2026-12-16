@@ -240,6 +240,7 @@ def test_manual_and_scheduled_checks_use_the_same_workflow(tmp_path, monkeypatch
     monkeypatch.setattr(engine_module, "ResearcherService", offline_service)
     # The bot previously omitted this flag while the worker set it explicitly.
     monkeypatch.delenv("RESEARCHER_STATUS_ONLY", raising=False)
+    monkeypatch.delenv("RESEARCHER_MAX_RETRIES_PER_JOB", raising=False)
     if scheduled:
         worker = ResearcherWorker(settings(tmp_path, schedule_enabled=True, status_only=True))
         worker.initialize_health()
@@ -249,6 +250,8 @@ def test_manual_and_scheduled_checks_use_the_same_workflow(tmp_path, monkeypatch
         asyncio.run(engine.refresh_source(event_id))
 
     scout, assessor = runner.calls
+    for call in (scout, assessor):
+        assert call["starting_agent"].model_settings.retry.max_retries == 1
     assert scout["starting_agent"].model_settings.max_tokens == 800
     assert assessor["starting_agent"].model_settings.max_tokens == 1650
     assert assessor["starting_agent"].output_type is RegistrationStatusCheck

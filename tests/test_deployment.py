@@ -237,6 +237,7 @@ def test_example_keeps_researcher_paused_with_a_dedicated_credential() -> None:
     assert "RESEARCHER_OPENAI_API_KEY=" in example
     assert "RESEARCHER_SCHEDULE_ENABLED=false" in example
     assert "RESEARCHER_STATUS_ONLY=true" in example
+    assert "RESEARCHER_MAX_RETRIES_PER_JOB=2" in example
     assert "RESEARCHER_RENDERING_ENABLED=false" in example
     assert "AI_EXTRACTOR_PROVIDER" not in example
     assert "OPENAI_EXTRACT_MODEL" not in example
@@ -375,17 +376,18 @@ def test_bootstrap_reset_failure_restores_backup_and_restarts_services(
 
 
 @pytest.mark.parametrize(
-    "schedule,bot_status,rendering,busy,success",
+    "schedule,bot_status,rendering,busy,worker_retries,success",
     [
-        ("true", "true", "false", False, True),
-        ("false", "true", "false", False, True),
-        ("true", "false", "false", False, False),
-        ("true", "true", "true", False, False),
-        ("true", "true", "false", True, False),
+        ("true", "true", "false", False, 2, True),
+        ("false", "true", "false", False, 2, True),
+        ("true", "false", "false", False, 2, False),
+        ("true", "true", "true", False, 2, False),
+        ("true", "true", "false", True, 2, False),
+        pytest.param("true", "true", "false", False, 0, False, id="retry-mismatch"),
     ],
 )
 def test_deploy_checks_both_services_before_stopping_monitoring(
-    tmp_path, schedule, bot_status, rendering, busy, success,
+    tmp_path, schedule, bot_status, rendering, busy, worker_retries, success,
 ):
     script = remote_script(
         read_project_file(".github/workflows/deploy.yml"), "Deploy selected commit"
@@ -399,6 +401,7 @@ def test_deploy_checks_both_services_before_stopping_monitoring(
       "compose run "*"python -c"*"import json"*)
         if [[ "$*" == *"--no-deps bot "* ]]; then
           export RESEARCHER_STATUS_ONLY="$BOT_STATUS" RESEARCHER_SCHEDULE_ENABLED=false
+          export RESEARCHER_MAX_RETRIES_PER_JOB=2
         fi
         "$PYTHON" -c "${!#}" || exit 1 ;;
       "compose exec "*"python -c"*"HealthStore"*)
@@ -419,6 +422,7 @@ def test_deploy_checks_both_services_before_stopping_monitoring(
             "RESEARCHER_OPENAI_API_KEY": "test-key",
             "RESEARCHER_SCHEDULE_ENABLED": schedule,
             "RESEARCHER_STATUS_ONLY": "true",
+            "RESEARCHER_MAX_RETRIES_PER_JOB": str(worker_retries),
             "RESEARCHER_RENDERING_ENABLED": rendering,
         },
     )
@@ -426,6 +430,9 @@ def test_deploy_checks_both_services_before_stopping_monitoring(
     assert (result.returncode == 0) == success, result.stderr
     assert ("compose stop researcher" in log) == success
     assert ("compose up -d" in log) == success
+    if worker_retries != 2:
+        assert "retry" in result.stderr
+        assert "docker image tag run4221-researcher:rollback-old run4221-researcher:latest" in log
     if success:
         assert log.index("while store.read()") < log.index("compose stop researcher")
         assert "run4221.researcher.health" in log

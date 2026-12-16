@@ -164,7 +164,7 @@ Manual `/update_event` checks, post-creation scans and scheduled checks
 use the same registration workflow by default (`RESEARCHER_STATUS_ONLY=true`).
 Creating an event with `/add_event` still extracts its full profile.
 The deployment checks that both services agree on refresh mode, models,
-search limit and output budget. Scheduling is configured independently
+search, output and retry limits. Scheduling is configured independently
 on the worker and can stay enabled during deployment.
 
 In status-only mode the engine captures the approved source and passes
@@ -172,6 +172,12 @@ the tracked event, reviewed URLs and open question directly to the scout.
 The scout can use up to 40% of the output budget. The assessor receives
 the remaining tokens and all eligible captures in one call. If the search
 finds no additional page, the assessor can still use the approved capture.
+
+Set `RESEARCHER_MAX_RETRIES_PER_JOB=2` in both runtime files to allow one
+retry for the scout and one for the assessor. Each stage can retry only
+if its initial request hits a rate limit before any model response.
+Exhausted quota, timeouts and inconclusive decisions do not trigger retries.
+The original time and token limits still apply.
 
 The focused registration check distinguishes overall entry from individual
 price tiers and priority periods. An expired tier alone cannot establish

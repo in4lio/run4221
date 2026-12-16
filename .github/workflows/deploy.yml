@@ -120,12 +120,13 @@ jobs:
           if s.rendering_enabled:
               raise SystemExit("Rendering must remain disabled")
           print(json.dumps([s.status_only, s.model, s.status_model or s.model,
-                            s.max_web_searches_per_job, s.max_output_tokens_per_job]))
+                            s.max_web_searches_per_job, s.max_output_tokens_per_job,
+                            s.max_retries_per_job]))
           '
           worker_refresh="$(docker compose run --rm -T --interactive=false --no-deps researcher uv run python -c "$refresh_settings")"
           bot_refresh="$(docker compose run --rm -T --interactive=false --no-deps bot uv run python -c "$refresh_settings")"
           if [[ -z "$worker_refresh" || "$worker_refresh" != "$bot_refresh" ]]; then
-            echo "Bot and researcher must use the same refresh mode, models and search/output limits." >&2
+            echo "Bot and researcher must use the same refresh mode, models, search, output and retry limits." >&2
             false
           fi
           docker compose run --rm -T --interactive=false --no-deps bot uv run python -c '
