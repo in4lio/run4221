@@ -65,6 +65,7 @@ class JobBudgetTracker:
         needs_web_search: bool,
         reserve_followups: int = 0,
         plan_refresh_search: bool = False,
+        status_scout: bool = False,
     ) -> ProviderCallLimits:
         """Bound the next call and keep unissued tokens for later steps in this job."""
 
@@ -83,6 +84,12 @@ class JobBudgetTracker:
         max_retries = self.remaining_retries
         assessment_reserve = self._assessment_output_reserve()
         reserved_tokens = reserve_followups * assessment_reserve
+        if status_scout:
+            # Status scans have just two calls. Keep at least 60% for the
+            # verdict even if the search uses its entire allowance.
+            reserved_tokens = max(reserved_tokens, max_output_tokens - max_output_tokens * 2 // 5)
+            if max_output_tokens - reserved_tokens < 128:
+                raise BudgetExhausted(BudgetCap.OUTPUT_TOKENS)
         if plan_refresh_search and self.remaining_web_searches and max_turns >= 3:
             # Split the allowance before the final assessment between the first pass
             # and the scout. Unused tokens carry over to the next call.

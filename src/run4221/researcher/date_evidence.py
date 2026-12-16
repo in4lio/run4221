@@ -62,7 +62,7 @@ _RANGE_AFTER = re.compile(
 )
 
 
-def _statements(primary: str) -> Iterator[tuple[int, int]]:
+def statement_spans(primary: str) -> Iterator[tuple[int, int]]:
     start = 0
     for boundary in _STATEMENT_END.finditer(primary):
         word = boundary["word"]
@@ -109,6 +109,21 @@ def _page_identifies_year(title: str, primary: str, year: int) -> bool:
     )
 
 
+def has_entry_window(primary: str, quote: str, opening: str, deadline: str) -> bool:
+    """Keep both dates in one printed range, even if a quote clips a digit."""
+    if not opening or not deadline:
+        return False
+    bounds = re.compile(
+        rf"(?<!\w){re.escape(opening)}\s*{_RANGE}\s*{re.escape(deadline)}(?!\w)",
+        re.IGNORECASE,
+    )
+    return any(
+        match.start() <= span.start() and span.end() <= match.end()
+        for span in bounds.finditer(primary)
+        for match in re.finditer(re.escape(quote), primary)
+    )
+
+
 def has_closing_bound(quote: str, deadline: str) -> bool:
     if not deadline:
         return False
@@ -123,7 +138,7 @@ def deadline_editions(quote: str, deadline: str, race_name: str) -> set[str]:
     label = f"(?:{re.escape(race_name)}|{_EDITION})" if race_name else _EDITION
     pattern = rf"\b(?:(\d{{4}})\s+{label}|{label}\s+(?:of\s+|de\s+)?(\d{{4}}))\b"
     years = set()
-    for start, end in _statements(quote):
+    for start, end in statement_spans(quote):
         statement = quote[start:end]
         if deadline in statement:
             label_text = statement.replace(deadline, " ")
@@ -161,7 +176,7 @@ def supports_event_date(value: str, quote: str, primary: str, title: str) -> boo
     japanese = rf"(?<![0-9A-Za-z_]){year}年\s*0?{month}月\s*0?{day}日(?![0-9A-Za-z_])"
     pattern = re.compile(rf"{western}|{japanese}", re.IGNORECASE)
     spans = [m.span() for m in re.finditer(re.escape(quote), primary)]
-    for start, end in _statements(primary):
+    for start, end in statement_spans(primary):
         for match in pattern.finditer(primary, start, end):
             date_end = match.end()
             if timestamp := match["iso"]:

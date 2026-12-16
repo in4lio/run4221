@@ -39,7 +39,6 @@ from run4221.researcher.agent import (
     ScoutHandoff,
     ScoutRequest,
     ScoutRunResult,
-    ScoutVerifiedFact,
 )
 from run4221.researcher.artifacts import ResearchArtifactStore
 from run4221.researcher.policy import (
@@ -485,47 +484,15 @@ class ResearcherService:
             completed_purposes.add(purpose)
 
         if self.status_only:
-            # First read the organizer page for context. The status assessor owns the final
-            # status decision, including when a search yields no additional usable page.
-            intake = await self.agent.assess(AssessmentRequest(
-                mode="refresh", context=context, evidence=(captured.as_agent_evidence(),),
-                reserve_continuation=True,
-            ))
-            await asyncio.to_thread(self._record_assessment, run_id, source.url, intake)
+            # The scout already receives the approved event context. Keep the
+            # page as evidence for one focused assessment after the search.
             gap = EvidenceGap(
                 purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
                 description="Is standard public entry available for this edition and distance?",
             )
-            handoff_suspects = set(intake.suspect_sources)
-            if intake.decision:
-                invalid, _ = _edition_limits(intake.decision, frozen_event)
-                handoff_suspects.update(invalid)
-                rejected = [
-                    item for item in intake.decision.applicability
-                    if AssessmentVerdict.REJECTED in (
-                        item.event_identity, item.event_edition, item.distance_category,
-                    )
-                ]
-                handoff_suspects.update(item.evidence for item in rejected)
-                # Identity and distance describe the whole page. A different edition's
-                # registration window can coexist with a current entry notice.
-                suspect_sources.update(
-                    item.evidence for item in rejected
-                    if AssessmentVerdict.REJECTED in (item.event_identity, item.distance_category)
-                    or EventUpdateField.REGISTRATION_STATUS in item.applicable_fields
-                    or EventUpdateField.EVENT_DATE in item.applicable_fields
-                )
-                observed = intake.decision.proposed_fields
-                race_date = (observed.event_date if observed else None) or (
-                    intake.withheld_values.get(EventUpdateField.EVENT_DATE)
-                )
-                if (race_date and frozen_event.event_date
-                        and race_date[:4] != frozen_event.event_date[:4]):
-                    suspect_sources.update(handoff_suspects)
-            else:
-                suspect_sources.update(handoff_suspects)
-            handoff = self._status_handoff(
-                gap, intake, captured, frozen_event, source.url, handoff_suspects,
+            handoff = ScoutHandoff(
+                open_question=gap,
+                reviewed_urls=tuple(dict.fromkeys((source.url, captured.snapshot.final_url))),
             )
             try:
                 await extend_evidence(gap, needs_targeted_search=True, handoff=handoff)
@@ -533,6 +500,17 @@ class ResearcherService:
                 await asyncio.to_thread(
                     self.artifacts.write_artifact, run_id, artifact_type="lookup_stop",
                     source_url=source.url, content={"state": stop.state.value, "detail": str(stop)},
+                )
+            # Keep looking when the original page belongs to another edition,
+            # but never let that page influence the final status.
+            eligible = _qualified_capture_references(
+                tuple(captures), frozen_event, anchor_url=source.url,
+            )
+            captures = [page for page in captures if page.reference in eligible]
+            if not captures:
+                return await self._finish_without_queue(
+                    run_id, source.url, RunState.SKIPPED, RunOutcome.INCONCLUSIVE,
+                    "No captured page qualifies for the tracked edition and distance.",
                 )
 
         while True:
@@ -1305,40 +1283,6 @@ class ResearcherService:
             raise PageFetchError("Page capture failed.") from error
         reference = await asyncio.to_thread(self.artifacts.write_page_snapshot, run_id, snapshot)
         return CapturedPage(snapshot=snapshot, reference=reference)
-
-    def _status_handoff(
-        self, gap: EvidenceGap, intake: AssessmentRunResult, page: CapturedPage,
-        event: TrackedEvent, anchor_url: str, suspect_sources: set[ArtifactReference],
-    ) -> ScoutHandoff:
-        facts = []
-        decision = intake.decision
-        if (
-            intake.state is AgentRunState.SUCCEEDED and decision and decision.proposed_fields
-            and page.reference not in suspect_sources
-            and self._valid_cited_references(decision, captures=(page,))
-            and page.reference in _qualified_capture_references(
-                (page,), event, anchor_url=anchor_url,
-            )
-        ):
-            _, date_only = _edition_limits(decision, event)
-            retained = _retain_refresh_support(
-                decision, suspect_sources, {},
-                frozenset({page.reference}), date_only=date_only,
-            )
-            for item in retained.field_support:
-                value = getattr(retained.proposed_fields, item.field.value)
-                if item.field == EventUpdateField.EVENT_DATE and event.event_date != value:
-                    continue
-                if (item.field != EventUpdateField.REGISTRATION_STATUS and value and item.quote
-                        and item.quote in page.snapshot.primary_text):
-                    facts.append(ScoutVerifiedFact(
-                        field=item.field, value=value, source_url=page.snapshot.final_url,
-                        quote=item.quote,
-                    ))
-        return ScoutHandoff(
-            open_question=gap, verified_facts=tuple(facts),
-            reviewed_urls=tuple(dict.fromkeys((page.snapshot.source_url, page.snapshot.final_url))),
-        )
 
     def _record_scout(
         self,
@@ -2211,6 +2155,8 @@ def _moderation_evidence(
 
 
 def _field_support_evidence_lines(decision: ResearchDecision) -> tuple[str, ...]:
+    # Keep the whole schema-bounded quote. The review service must see when
+    # its excerpt is incomplete so it can require human review.
     return tuple(
         "Researcher field support: "
         f"{support.field.value} <- "
@@ -2218,7 +2164,7 @@ def _field_support_evidence_lines(decision: ResearchDecision) -> tuple[str, ...]
             f"{reference.artifact_name}#{reference.content_hash[:12]}"
             for reference in support.evidence
         )
-        + (f" | {_single_line(support.quote, 500)}" if support.quote else "")
+        + (f" | {' '.join(support.quote.split())}" if support.quote else "")
         for support in decision.field_support
     )
 

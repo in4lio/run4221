@@ -1,21 +1,29 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
+from pydantic import ValidationError
 
 from run4221.researcher.agent import FrozenContextField, ResearchAgentJob
 from run4221.researcher.registration_status import (
     RegistrationStatusCheck,
+    StatusEvidenceError,
+    StatusFact,
     resolve_registration_status,
+    status_fragments,
 )
 from run4221.researcher.schemas import ResearchBudget
 from tests.test_researcher_agent import FakeRunner, assessment_request, fake_result
 
+DEADLINE = "2027 edition applications: October 1, 2026 to November 12, 2026."
+
 
 def status_fact(**changes):
     return {
+        "scope": "overall", "opening_text": None,
         "finding": "entry_deadline", "evidence_key": "E1",
-        "quote": "2027 edition applications: October 1, 2026 to November 12, 2026",
+        "fragment_ids": [1],
         "deadline_text": "November 12, 2026", "same_event": True, "same_edition": True,
         "same_distance": True, "standard_public_route": True, **changes,
     }
@@ -26,14 +34,14 @@ def status_fact(**changes):
     ([status_fact()], False, "2026-11-12", None, None),
     ([status_fact(deadline_text="October 1, 2026")], False, "2026-11-13",
      None, "unverified_status_deadline"),
-    ([status_fact(quote="Different page")], False, "2026-11-13", None, "unverified_status_quote"),
+    ([status_fact(fragment_ids=[3])], False, "2026-11-13", None, "unknown_status_fragment"),
     ([status_fact(evidence_key="E2")], False, "2026-11-13", None, "unknown_evidence_key"),
     ([status_fact(standard_public_route=False)], False, "2026-11-13", None, None),
     ([status_fact(same_edition=False)], False, "2026-11-13", None, None),
     ([status_fact()], True, "2026-11-13", None, None),
-    ([status_fact(), status_fact(finding="open", deadline_text=None, quote="Entries reopened.")],
+    ([status_fact(), status_fact(finding="open", deadline_text=None, fragment_ids=[2])],
      False, "2026-11-13", None, None),
-    ([status_fact(finding="open", deadline_text=None, quote="Entries reopened.")],
+    ([status_fact(finding="open", deadline_text=None, fragment_ids=[2])],
      False, "2026-11-13", "open", None),
 ])
 def test_focused_status_uses_local_capture_day_and_scoped_evidence(
@@ -46,7 +54,8 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     request = assessment_request()
     page = request.evidence[0].model_copy(update={
         "fetched_at": datetime.fromisoformat(as_of).replace(tzinfo=UTC),
-        "primary_text": status_fact()["quote"] + ". Entries reopened.",
+        "primary_text": DEADLINE + "  Entries reopened.",
+        "chrome_text": "Menu with unrelated fees",
     })
     request = request.model_copy(update={
         "focus": "registration_status", "evidence": (page,),
@@ -55,6 +64,10 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     })
     result = asyncio.run(job.assess(request))
     agent = runner.calls[0]["starting_agent"]
+    payload = json.loads(runner.calls[0]["input"].split("\n", 1)[1])
+    [source] = payload["evidence"]
+    assert source["fragments"] == {"1": DEADLINE, "2": "  Entries reopened."}
+    assert source.keys() == {"evidence_key", "fragments", "final_url", "title", "fetched_at"}
     assert agent.output_type is RegistrationStatusCheck and agent.tools == []
     assert agent.model == result.metadata.model == "gpt-6.1-terra"
     assert result.metadata.failure_reason == failure
@@ -63,8 +76,75 @@ def test_focused_status_uses_local_capture_day_and_scoped_evidence(
     elif status:
         assert result.decision.proposed_fields.registration_status == status
         assert result.decision.field_support[0].evidence == (page.reference,)
+        expected_quote = DEADLINE if status == "closed" else "Entries reopened."
+        assert result.decision.field_support[0].quote == expected_quote
     else:
         assert result.decision.action == "inconclusive"
+
+
+def status_request(*texts):
+    request = assessment_request()
+    template = request.evidence[0]
+    pages = tuple(
+        template.model_copy(update={
+            "primary_text": text,
+            "reference": template.reference.model_copy(update={"artifact_name": f"page-{n}.json"}),
+        })
+        for n, text in enumerate(texts)
+    )
+    return request.model_copy(update={"evidence": pages})
+
+
+def select_passage(page, ids):
+    fact = status_fact(finding="open", deadline_text=None, evidence_key=page, fragment_ids=ids)
+    return RegistrationStatusCheck.model_validate({
+        "facts": [fact], "conflicting_status": False, "confidence": 0.9,
+    })
+
+
+@pytest.mark.parametrize("changes", [
+    {"fragment_ids": []}, {"fragment_ids": [False]}, {"fragment_ids": ["1"]},
+    {"fragment_ids": [0]}, {"fragment_ids": [-1]}, {"quote": "Invented status."},
+])
+def test_model_can_only_select_positive_integer_identifiers(changes):
+    with pytest.raises(ValidationError):
+        StatusFact.model_validate(status_fact(**changes))
+
+
+@pytest.mark.parametrize(("key", "ids", "error"), [
+    ("E1", [4], "unknown_status_fragment"),
+    ("E2", [3, 4], "unknown_status_fragment"),
+    ("E1", [1, 3], "noncontiguous_status_fragments"),
+    ("E1", [2, 1], "noncontiguous_status_fragments"),
+    ("E1", [2, 2], "noncontiguous_status_fragments"),
+])
+def test_selection_cannot_skip_a_qualifier_or_mix_sources(key, ids, error):
+    request = status_request("Entries open. Only for teams. Join now!", "Public entry open.")
+    with pytest.raises(StatusEvidenceError, match=error):
+        resolve_registration_status(select_passage(key, ids), request)
+
+
+def test_selection_restores_original_whitespace_and_reference_across_a_split():
+    passage = "Registration details " * 11 + "  01.12.2026 – 28.02.2027  €70."
+    request = status_request("Another race.", passage)
+    first, second = status_fragments(request)
+    assert list(first) == [1] and list(second) == [2, 3]
+    assert "".join(second.values()) == passage
+    result = resolve_registration_status(select_passage("E2", [2, 3]), request)
+    [support] = result.field_support
+    assert support.evidence == (request.evidence[1].reference,)
+    assert support.quote == passage
+
+
+def test_empty_page_and_overlong_quote_are_not_citable():
+    request = status_request("", "text " * 220)
+    first, second = status_fragments(request)
+    assert first == {}
+    with pytest.raises(StatusEvidenceError, match="unknown_status_fragment"):
+        resolve_registration_status(select_passage("E1", [1]), request)
+    with pytest.raises(StatusEvidenceError, match="unverified_status_quote"):
+        resolve_registration_status(select_passage("E2", list(second)), request)
+
 
 @pytest.mark.parametrize(("window", "day", "approved", "expected"), [
     ("Applications closed on November 12, 2025.", "November 12, 2025", None, None),
@@ -106,11 +186,46 @@ def test_open_and_unscoped_past_deadline_need_more_evidence():
     assert decision.action == "inconclusive"
 
 
+@pytest.mark.parametrize("scope", ["phase_only", "uncertain", "public_window"])
+@pytest.mark.parametrize("finding", ["closed", "sold_out", "entry_deadline"])
+def test_partial_closure_cannot_end_public_entry(scope, finding):
+    partial = status_fact(scope=scope, finding=finding)
+    assert resolve_facts([partial]).action == "inconclusive"
+    active = status_fact(
+        scope="public_window", finding="open", opening_text="01.12.2026",
+        deadline_text="28.02.2027", quote="Standard entry 01.12.2026 – 28.02.2027",
+    )
+    decision = resolve_facts([partial, active])
+    assert decision.proposed_fields.registration_status == "open"
+    assert decision.field_support[0].quote == active["quote"]
+
+
+@pytest.mark.parametrize("start,end,quote", [
+    ("2026-10-01", "2026-12-10", "Entries 2026-10-01 to 2026-12-10"),
+    ("2026-12-12", "2027-01-30", "Entries 2026-12-12 to 2027-01-30"),
+    ("2026-12-01", "2027-01-30", "Entries 2026-12-12 to 2027-01-30"),
+    ("2026-12-01", "2027-01-30", "Entries 2026-12-01 to 2026-12-10"),
+    ("2026-12-01", "2028-01-30", "Entries 2026-12-01 to 2028-01-30"),
+    ("2026-12-01", "2027-01-30", "2026-12-01 to 2026-12-02 and 2027-01-01 to 2027-01-30"),
+    ("1.12.2026", "30.01.2027", "Entries 21.12.2026 – 30.01.2027"),
+])
+def test_public_phase_needs_literal_current_dates(start, end, quote):
+    fact = status_fact(scope="public_window", finding="open", opening_text=start,
+                       deadline_text=end, quote=quote)
+    assert resolve_facts([fact]).action == "inconclusive"
+
+
+def test_final_closure_still_counts():
+    fact = status_fact(finding="closed", deadline_text=None,
+                       quote="All standard entries are closed.")
+    assert resolve_facts([fact]).proposed_fields.registration_status == "closed"
+
+
 def resolve_facts(facts, approved=None):
     request = assessment_request()
     page = request.evidence[0].model_copy(update={
         "fetched_at": datetime(2026, 12, 11, tzinfo=UTC),
-        "primary_text": " ".join(fact["quote"] for fact in facts),
+        "primary_text": " ".join(fact.get("quote", DEADLINE) for fact in facts),
     })
     context = {"event_date": "2027-09-26", "timezone": "Europe/Berlin", "name": "River Marathon"}
     if approved:
@@ -119,7 +234,12 @@ def resolve_facts(facts, approved=None):
         "evidence": (page,),
         "context": tuple(FrozenContextField(name=k, value=v) for k, v in context.items()),
     })
+    selections = []
+    for number, fact in enumerate(facts, 1):
+        selection = {**fact, "fragment_ids": [number]}
+        selection.pop("quote", None)
+        selections.append(selection)
     check = RegistrationStatusCheck.model_validate({
-        "facts": facts, "conflicting_status": False, "confidence": 0.9,
+        "facts": selections, "conflicting_status": False, "confidence": 0.9,
     })
     return resolve_registration_status(check, request)

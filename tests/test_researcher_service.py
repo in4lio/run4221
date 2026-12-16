@@ -39,7 +39,6 @@ from run4221.researcher.agent import (
 from run4221.researcher.artifacts import ResearchArtifactStore
 from run4221.researcher.schemas import (
     ArtifactReference,
-    AssessmentVerdict,
     EventProfileDraft,
     EventUpdateField,
     EvidenceGap,
@@ -412,19 +411,11 @@ def test_refresh_keeps_lottery_dates_while_looking_for_standard_entry_status(tmp
 
 
 @pytest.mark.parametrize("new_page", [True, False])
-def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_path, new_page):
+def test_status_scan_passes_approved_context_and_checks_available_pages_once(tmp_path, new_page):
     db = database_url(tmp_path)
     source = tracked_source(db)
     url = "https://baden.example/marathon/registration-faq"
     window = "Marathon applications ended on November 12, 2026."
-
-    def intake(request):
-        assert request.focus is None
-        return supported_update(
-            request, proposed_fields={"registration_close_at": "2026-11-12",
-                                      "registration_status": "open"},
-            quotes={"registration_close_at": window, "registration_status": "uncited"},
-        )
 
     def verdict(request):
         assert request.focus == "registration_status"
@@ -432,7 +423,7 @@ def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_pat
         return supported_update(request, proposed_fields={"registration_status": "closed"},
                                 evidence_indexes=(-1,), quotes={"registration_status": window})
 
-    agent = FakeAgent(assessments=[intake, verdict], candidates=[ResearchCandidate(
+    agent = FakeAgent(assessments=[verdict], candidates=[ResearchCandidate(
         source_url=url if new_page else source.url, title="Baden Marathon 2027",
         snippet="Marathon entry information.", event_date=source.event.event_date,
     )])
@@ -443,12 +434,16 @@ def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_pat
     worker.status_only = True
     worker.persist_queue = False
     result = asyncio.run(worker.refresh(source))
-    assert agent.call_order == ["assess", "scout", "assess"]
+    assert agent.call_order == ["scout", "assess"]
     [scout] = agent.scout_calls
     assert scout.handoff.open_question.purpose == "registration_status"
     assert scout.handoff.reviewed_urls == (source.url,)
-    [fact] = scout.handoff.verified_facts
-    assert (fact.field, fact.value, fact.quote) == ("registration_close_at", "2026-11-12", window)
+    context = {item.name: item.value for item in scout.context}
+    assert context["event_date"] == source.event.event_date
+    assert context["distances"] == "marathon"
+    assert context["approved_source_url"] == source.url
+    assert context["registration_close_at"] == ""
+    assert window not in scout.model_dump_json()
     assert result.queue_reference is None
     assert result.status.status == "succeeded"
     [artifact] = (tmp_path / "runs" / result.run_id).glob("shadow_proposal-*.json")
@@ -458,47 +453,95 @@ def test_status_scan_hands_off_verified_facts_and_checks_available_pages(tmp_pat
     assert find_event(source.event.id, db) == source.event
 
 
-@pytest.mark.parametrize(("intake_field", "rejection", "admitted"), [
-    ("registration_open_at", None, True),
-    ("event_date", None, False),
-    ("registration_open_at", "distance_category", False),
-    ("registration_open_at", "event_identity", False),
-    ("registration_open_at", "event_edition", True),
+@pytest.mark.parametrize("title", [
+    "Baden Marathon 2028", "Baden Half Marathon 2027", "Baden Kids Run 2027",
 ])
-def test_status_scan_scopes_intake_mismatch(tmp_path, intake_field, rejection, admitted):
+@pytest.mark.parametrize("replacement", [True, False])
+def test_status_scan_excludes_wrong_page_before_assessment(tmp_path, title, replacement):
     db = database_url(tmp_path)
     source = tracked_source(db)
+    url = "https://baden.example/marathon/registration-faq"
     notice = "Standard entries for the 2027 edition are sold out."
-    later = "The next race is on 2028-01-15."
-    def intake(request):
-        decision = supported_update(request, proposed_fields={intake_field: "2028-01-15"},
-                                    quotes={intake_field: later})
-        if rejection:
-            [item] = decision.applicability
-            item = item.model_copy(update={rejection: AssessmentVerdict.REJECTED})
-            decision = decision.model_copy(update={"applicability": (item,)})
-        return decision
+    candidates = [ResearchCandidate(
+        source_url=url, title="Baden Marathon 2027", snippet=notice,
+        event_date=source.event.event_date,
+    )] if replacement else []
+
+    async def fetch(address):
+        if address == source.url:
+            return replace(snapshot(address, title=title, text="Register now."), heading=title)
+        return snapshot(address, primary_text=notice)
 
     def verdict(request):
+        [only] = request.evidence
+        assert only.final_url == url
         return supported_update(request, proposed_fields={"registration_status": "sold_out"},
                                 quotes={"registration_status": notice})
 
-    agent = FakeAgent(assessments=[intake, verdict], candidates=[])
-    async def fetch(url):
-        return snapshot(url, primary_text=f"{notice} {later}")
-    worker = service(tmp_path, url=db, agent=agent, fetch=fetch,
-                     budget=ResearchBudget(max_web_searches_per_job=1))
+    agent = FakeAgent(assessments=[verdict], candidates=candidates)
+    worker = service(tmp_path, url=db, agent=agent, fetch=fetch)
     worker.status_only = True
     result = asyncio.run(worker.refresh(source))
-    assert agent.scout_calls[0].handoff.verified_facts == ()
     rows = list_proposed_event_updates(database_url=db)
-    if admitted:
-        assert agent.call_order == ["assess", "scout", "assess"]
-        assert [(row.status, row.proposed_fields) for row in rows] == [
-            ("pending", {"registration_status": "sold_out"}),
-        ]
+    if replacement:
+        assert agent.call_order == ["scout", "assess"]
+        assert [row.proposed_fields for row in rows] == [{"registration_status": "sold_out"}]
     else:
+        assert agent.call_order == ["scout"]
         assert result.status.outcome == "inconclusive" and not rows
+
+
+@pytest.mark.parametrize(("scout_usage", "limits"), [
+    (606, [800, 1394]), (800, [800, 1200]), (None, [800, 1200]),
+    (TimeoutError(), [800, 1200]),
+])
+def test_status_scan_uses_one_budget_for_search_and_verdict(tmp_path, scout_usage, limits):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    notice = "Standard entries for the 2027 edition are sold out."
+    scout = (scout_usage if isinstance(scout_usage, Exception) else
+             fake_result({"candidates": []}, output_tokens=scout_usage, web_search_calls=1))
+    fact = dict(scope="overall", finding="sold_out", fragment_ids=[1], evidence_key="E1",
+                opening_text=None, deadline_text=None, same_event=True, same_edition=True,
+                same_distance=True, standard_public_route=True)
+    runner = FakeRunner(scout, fake_result(
+        {"facts": [fact], "conflicting_status": False, "confidence": 0.94},
+        output_tokens=1100,
+    ))
+    budget = ResearchBudget(max_output_tokens_per_job=2000, max_agent_turns_per_job=2)
+    agent = ResearchAgentJob(instructions="Assess.", prompt_reference="test", budget=budget,
+                             runner=runner, separate_status_check=True)
+
+    async def fetch(address):
+        return snapshot(address, primary_text=notice)
+
+    worker = service(tmp_path, url=db, agent=agent, fetch=fetch, budget=budget)
+    worker.status_only = True
+    result = asyncio.run(worker.refresh(source))
+    assert result.status.outcome == "proposal_created"
+    assert [c["starting_agent"].model_settings.max_tokens for c in runner.calls] == limits
+    assert agent.budget.remaining_output_tokens == limits[-1] - 1100
+    assert [r.proposed_fields for r in list_proposed_event_updates(database_url=db)] == [
+        {"registration_status": "sold_out"},
+    ]
+
+
+def test_status_queue_preserves_quote_beyond_review_excerpt_limit(tmp_path):
+    db = database_url(tmp_path)
+    source = tracked_source(db)
+    passage = "Registration details. " * 25 + "Standard public entries are open."
+    agent = FakeAgent(assessments=[lambda request: supported_update(
+        request, quotes={"registration_status": passage},
+    )])
+
+    async def fetch(address):
+        return snapshot(address, primary_text=passage)
+
+    worker = service(tmp_path, url=db, agent=agent, fetch=fetch)
+    worker.status_only = True
+    asyncio.run(worker.refresh(source))
+    [proposal] = list_proposed_event_updates(database_url=db)
+    assert any(line.endswith(" | " + passage) for line in proposal.evidence)
 
 
 def test_refresh_discards_unchanged_echoed_fields_and_their_support(tmp_path: Path) -> None:

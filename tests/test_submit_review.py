@@ -225,6 +225,13 @@ def test_permit_cannot_be_reused_after_operator_decision_or_edit(ready):
         (
             """update proposed_event_updates
                set evidence=json_insert(evidence,'$[#]',
+                   'Researcher field support: registration_status <- page | ' ||
+                   printf('%0501d', 1))""",
+            "insufficient_evidence",
+        ),
+        (
+            """update proposed_event_updates
+               set evidence=json_insert(evidence,'$[#]',
                    'Researcher conflict: registration_status')""",
             "insufficient_evidence",
         ),

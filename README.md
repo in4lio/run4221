@@ -160,6 +160,21 @@ Once an event is tracked, the bot monitors it in the background. When registrati
 a date changes, a race sells out, or useful new information appears, the system prepares
 an update and publishes it to the channel and website after the required review.
 
+In status-only mode the worker captures the approved source and passes
+the tracked event, reviewed URLs and open question directly to the scout.
+The scout can use up to 40% of the output budget. The assessor receives
+the remaining tokens and all eligible captures in one call. If the search
+finds no additional page, the assessor can still use the approved capture.
+
+The focused registration check distinguishes overall entry from individual
+price tiers and priority periods. An expired tier alone cannot establish
+closure. The assessor selects consecutive numbered fragments from one
+eligible page. The worker extracts the exact passage from the frozen text.
+It rejects unknown IDs, gaps and selections spanning different pages.
+For an active public window both dates must appear in one printed range.
+The worker checks that range against the capture date in the
+race's time zone. Unresolved or conflicting evidence leaves the status unchanged.
+
 With `RESEARCHER_SCHEDULE_ENABLED=true`, the researcher checks the approved
 registration calendar every minute between jobs. It uses the latest opening and
 closing times for each monitored race. For dates without a time, it checks at 09:00
