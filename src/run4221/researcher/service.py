@@ -488,7 +488,10 @@ class ResearcherService:
             # page as evidence for one focused assessment after the search.
             gap = EvidenceGap(
                 purpose=EvidenceRequestPurpose.REGISTRATION_STATUS,
-                description="Is standard public entry available for this edition and distance?",
+                description=(
+                    "Can new entrants register for this edition and distance? If full, find "
+                    "whether the official waiting list still accepts new applications."
+                ),
             )
             handoff = ScoutHandoff(
                 open_question=gap,

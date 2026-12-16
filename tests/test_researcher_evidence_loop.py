@@ -328,7 +328,7 @@ CASES = (
         "2026-12-06",
         "propose_update",
         "registration_status",
-        "sold_out",
+        "waitlist",
         ("confirmed", "confirmed", "confirmed"),
         ("sold out", "waiting list"),
         ("21K registration is open",),

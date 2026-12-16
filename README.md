@@ -188,6 +188,12 @@ For an active public window both dates must appear in one printed range.
 The worker checks that range against the capture date in the
 race's time zone. Unresolved or conflicting evidence leaves the status unchanged.
 
+An official waiting list accepting new applicants for standard entries
+counts as `waitlist`, even when every bib has sold. This includes reserves
+for cancellations. The focused check requires explicit evidence that the list
+no longer accepts new applicants before replacing `waitlist` with `sold_out`
+or `closed`. A sellout or a direct-entry deadline alone is insufficient.
+
 With `RESEARCHER_SCHEDULE_ENABLED=true`, the researcher checks the approved
 registration calendar every minute between jobs. It uses the latest opening and
 closing times for each monitored race. For dates without a time, it checks at 09:00

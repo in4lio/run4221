@@ -300,7 +300,8 @@ def test_default_researcher_fetcher_is_single_page_fetcher() -> None:
     ("status", "announcement"),
     (
         ("open", "Standard 42K entries are open."),
-        ("sold_out", "Standard 42K entries are sold out. A separate reserve list is available."),
+        ("sold_out", "Standard 42K entries are sold out. The reserve list is full."),
+        ("waitlist", "Standard 42K entries are sold out. Join the reserve list now."),
         ("waitlist", "The waiting list is the only route for standard 42K entry."),
     ),
 )

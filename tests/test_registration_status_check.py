@@ -221,13 +221,69 @@ def test_final_closure_still_counts():
     assert resolve_facts([fact]).proposed_fields.registration_status == "closed"
 
 
-def resolve_facts(facts, approved=None):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("finding", ["sold_out", "closed"])
+def test_active_reserve_after_general_entry_ends_cites_intake(finding, reverse):
+    facts = [
+        status_fact(quote="General entry has ended.", finding=finding, deadline_text=None),
+        status_fact(quote="Join the reserve list now.", finding="waitlist", deadline_text=None),
+    ]
+    decision = resolve_facts(facts[::-1] if reverse else facts)
+    assert decision.proposed_fields.registration_status == "waitlist"
+    assert decision.field_support[0].quote == facts[1]["quote"]
+
+
+@pytest.mark.parametrize("finding", ["sold_out", "closed", "entry_deadline"])
+@pytest.mark.parametrize("exclusion", [
+    None, {"same_distance": False}, {"same_edition": False}, {"standard_public_route": False},
+    {"scope": "uncertain"}, {"scope": "phase_only"},
+])
+def test_general_closure_cannot_end_a_known_waitlist(finding, exclusion):
+    fact = status_fact(finding=finding, deadline_text=None, quote="Direct entry has ended.")
+    if finding == "entry_deadline":
+        fact = status_fact()
+    facts = [fact]
+    if exclusion is not None:
+        facts.append(status_fact(
+            finding="waitlist_unavailable", deadline_text=None,
+            quote="No new waiting list applications.", **exclusion,
+        ))
+    assert resolve_facts(facts, current="waitlist").action == "inconclusive"
+
+
+def test_waitlist_closure_requires_both_facts_and_cites_the_change():
+    request = status_request("All bibs sold.", "The waiting list is full.")
+    request = request.model_copy(update={"context": (
+        FrozenContextField(name="registration_status", value="waitlist"),
+    )})
+    sale = status_fact(finding="sold_out", deadline_text=None)
+    ended = status_fact(
+        finding="waitlist_unavailable", deadline_text=None, evidence_key="E2", fragment_ids=[2],
+    )
+    check = RegistrationStatusCheck(facts=[sale, ended], conflicting_status=False, confidence=0.98)
+    result = resolve_registration_status(check, request)
+    assert result.proposed_fields.registration_status == "sold_out"
+    assert result.evidence == [page.reference for page in request.evidence]
+    assert result.field_support[0].quote == "The waiting list is full."
+    assert result.field_support[0].evidence == (request.evidence[1].reference,)
+    only_list = check.model_copy(update={"facts": check.facts[1:]})
+    assert resolve_registration_status(only_list, request).action == "inconclusive"
+
+
+def test_conflicting_waitlist_intake_abstains_even_if_model_misses_conflict():
+    active = status_fact(quote="Join now.", finding="waitlist", deadline_text=None)
+    ended = status_fact(quote="List full.", finding="waitlist_unavailable", deadline_text=None)
+    assert resolve_facts([active, ended]).action == "inconclusive"
+
+
+def resolve_facts(facts, approved=None, current="unknown"):
     request = assessment_request()
     page = request.evidence[0].model_copy(update={
         "fetched_at": datetime(2026, 12, 11, tzinfo=UTC),
         "primary_text": " ".join(fact.get("quote", DEADLINE) for fact in facts),
     })
     context = {"event_date": "2027-09-26", "timezone": "Europe/Berlin", "name": "River Marathon"}
+    context["registration_status"] = current
     if approved:
         context["registration_close_at"] = approved
     request = request.model_copy(update={

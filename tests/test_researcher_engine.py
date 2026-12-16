@@ -250,6 +250,8 @@ def test_manual_and_scheduled_checks_use_the_same_workflow(tmp_path, monkeypatch
         asyncio.run(engine.refresh_source(event_id))
 
     scout, assessor = runner.calls
+    handoff = json.loads(scout["input"].split("\n", 1)[1])["handoff"]
+    assert "waiting list" in handoff["open_question"]["description"]
     for call in (scout, assessor):
         assert call["starting_agent"].model_settings.retry.max_retries == 1
     assert scout["starting_agent"].model_settings.max_tokens == 800

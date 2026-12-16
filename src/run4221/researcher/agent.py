@@ -42,6 +42,7 @@ from run4221.researcher.policy import (
 )
 from run4221.researcher.registration_status import (
     STATUS_POLICY,
+    WAITLIST_POLICY,
     RegistrationStatusCheck,
     StatusEvidenceError,
     resolve_registration_status,
@@ -131,9 +132,7 @@ A published planned closing date supports registration_close_at. Quote its quali
 For registration_status check all phases of the standard public route as of capture.
 The end of one price tier, pre-sale or allocation is not the end of public entry.
 Quote the active phase if available. If only a partial closure is known, leave status
-unresolved. A phase boundary alone cannot set the overall closing date. Sold-out places
-with a separate non-entry waiting list mean sold_out. A waiting list that is itself
-the only standard entry route means waitlist.
+unresolved. A phase boundary alone cannot set the overall closing date.
 For clear_fields report only explicit withdrawals. Include the exact withdrawn_value
 in its normalized field format and quote the complete statement identifying that value.
 For an event date, quote both the specific retraction and the current statement that
@@ -560,7 +559,7 @@ class ResearchAgentJob:
     def _assessor_agent(
         self, limits: ProviderCallLimits, mode: Literal["profile", "refresh", "registration_status"]
     ) -> Agent[None]:
-        boundary = _ASSESSOR_BOUNDARY
+        boundary = _ASSESSOR_BOUNDARY + WAITLIST_POLICY
         output_type = ProfileAssessmentOutcome
         if mode == "registration_status":
             output_type = RegistrationStatusCheck
